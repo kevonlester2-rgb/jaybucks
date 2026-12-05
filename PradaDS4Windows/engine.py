@@ -220,17 +220,13 @@ def _setup_sdl(hidapi_xbox=True):
     sdlc.init()
     _sdl['pg'] = pygame
     _sdl['c'] = sdlc
-    S = sdlc
-    _sdl['btn'] = {'A': S.CONTROLLER_BUTTON_A, 'B': S.CONTROLLER_BUTTON_B, 'X': S.CONTROLLER_BUTTON_X,
-                   'Y': S.CONTROLLER_BUTTON_Y, 'LB': S.CONTROLLER_BUTTON_LEFTSHOULDER,
-                   'RB': S.CONTROLLER_BUTTON_RIGHTSHOULDER, 'View': S.CONTROLLER_BUTTON_BACK,
-                   'Menu': S.CONTROLLER_BUTTON_START, 'LS click': S.CONTROLLER_BUTTON_LEFTSTICK,
-                   'RS click': S.CONTROLLER_BUTTON_RIGHTSTICK, 'D-pad Up': S.CONTROLLER_BUTTON_DPAD_UP,
-                   'D-pad Down': S.CONTROLLER_BUTTON_DPAD_DOWN, 'D-pad Left': S.CONTROLLER_BUTTON_DPAD_LEFT,
-                   'D-pad Right': S.CONTROLLER_BUTTON_DPAD_RIGHT, 'Guide': S.CONTROLLER_BUTTON_GUIDE,
-                   'Share': 15, 'P1': 16, 'P2': 17, 'P3': 18, 'P4': 19, 'Touchpad': 20}
-    _sdl['ax'] = (S.CONTROLLER_AXIS_LEFTX, S.CONTROLLER_AXIS_LEFTY, S.CONTROLLER_AXIS_RIGHTX,
-                  S.CONTROLLER_AXIS_RIGHTY, S.CONTROLLER_AXIS_TRIGGERLEFT, S.CONTROLLER_AXIS_TRIGGERRIGHT)
+    # SDL's own numbers (stable): the pygame module in some versions has no named constants.
+    _sdl['btn'] = {'A': 0, 'B': 1, 'X': 2, 'Y': 3, 'View': 4, 'Guide': 5, 'Menu': 6, 'LS click': 7,
+                   'RS click': 8, 'LB': 9, 'RB': 10, 'D-pad Up': 11, 'D-pad Down': 12, 'D-pad Left': 13,
+                   'D-pad Right': 14, 'Share': 15, 'P1': 16, 'P2': 17, 'P3': 18, 'P4': 19, 'Touchpad': 20}
+    _sdl['ax'] = (0, 1, 2, 3, 4, 5)   # left x, left y, right x, right y, left trigger, right trigger
+    _sdl['ev_gc'] = getattr(pygame, 'CONTROLLERDEVICEADDED', 0x653)
+    _sdl['ev_joy'] = getattr(pygame, 'JOYDEVICEADDED', 0x605)
 
 
 def _clamp(v):
@@ -242,6 +238,7 @@ class Pad:
         self.name, self.c, self.j = name, ctrl, joy
         self.kind = kind_of(name)
         self.rum = (0, 0)
+        self.idx, self.is_gc = -1, False
         self.stick_l, self.stick_r = Stick(), Stick()
 
     def attached(self):
@@ -404,6 +401,8 @@ class Engine(threading.Thread):
             self.log('Ignored a new device that appeared while the virtual controller was starting (that is our own).')
             return
         pg, S = _sdl['pg'], _sdl['c']
+        if any(p.idx == idx and p.is_gc == is_gc for p in self.pads):
+            return
         try:
             if is_gc:
                 name = S.name_forindex(idx) or 'Controller'
@@ -415,15 +414,16 @@ class Engine(threading.Thread):
         except Exception as e:
             self.log('Could not open controller %s: %r' % (idx, e))
             return
+        pad.idx, pad.is_gc = idx, is_gc
         self.pads.append(pad)
         self.log('Controller connected: %s (%s)' % (pad.name, pad.kind))
 
     def _events(self):
         pg, S = _sdl['pg'], _sdl['c']
         for ev in pg.event.get():
-            if ev.type == pg.CONTROLLERDEVICEADDED:
+            if ev.type == _sdl['ev_gc']:
                 self._add(ev.device_index, True)
-            elif ev.type == pg.JOYDEVICEADDED and not S.is_controller(ev.device_index):
+            elif ev.type == _sdl['ev_joy'] and not S.is_controller(ev.device_index):
                 self._add(ev.device_index, False)
         for p in list(self.pads):
             if not p.attached():
@@ -453,6 +453,12 @@ class Engine(threading.Thread):
     def run(self):
         try:
             _setup_sdl(self.hidapi_xbox)
+            try:                               # pads that were already plugged in before we started
+                pg, S = _sdl['pg'], _sdl['c']
+                for i in range(pg.joystick.get_count()):
+                    self._add(i, bool(S.is_controller(i)))
+            except Exception as e:
+                self.log('Startup scan: %r' % e)
             if sys.platform == 'win32':
                 import ctypes
                 ctypes.windll.winmm.timeBeginPeriod(1)
