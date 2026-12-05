@@ -1,0 +1,515 @@
+"""Prada DS4Windows engine.
+
+Reads any controller (SDL: Xbox, PlayStation, Switch, GameSir, 8BitDo, generic...),
+applies your profile (dead zones, curves, remaps, turbo...) and sends the result to a
+virtual Xbox 360 or DualShock 4 controller through ViGEmBus (vgamepad).
+"""
+import math
+import os
+import re
+import sys
+import threading
+import time
+import traceback
+
+SRC = ['A', 'B', 'X', 'Y', 'LB', 'RB', 'LT', 'RT', 'View', 'Menu', 'LS click', 'RS click',
+       'D-pad Up', 'D-pad Down', 'D-pad Left', 'D-pad Right', 'Guide', 'Share', 'Touchpad',
+       'P1', 'P2', 'P3', 'P4']
+OUT_NAMES = SRC[:17]                       # things a virtual pad has
+TARGETS = ['Default', 'Unbound'] + OUT_NAMES
+CURVES = ['Linear', 'Enhanced Precision', 'Quadratic', 'Cubic', 'Easeout Quad', 'Easeout Cubic', 'Custom']
+
+STICK_DEF = dict(dzt='Radial', dz=0.0, mz=100.0, adz=0.0, mo=100.0, vs=100.0, sens=1.0, curve='Linear',
+                 exp=1.0, sq=0, rot=0.0, fuzz=0.0, asb=0, asbd=135.0, asbt=5.0, xo=0.0, yo=0.0, inv=0)
+TRIG_DEF = dict(dz=0.0, mz=100.0, adz=0.0, mo=100.0, sens=1.0, curve='Linear', exp=1.0, tsm='Disabled')
+
+
+def new_profile():
+    return {'ls': dict(STICK_DEF), 'rs': dict(STICK_DEF), 'l2': dict(TRIG_DEF), 'r2': dict(TRIG_DEF),
+            'lb': {'mode': 'Static color', 'r': 0, 'g': 200, 'b': 60, 'bright': 100.0, 'speed': 50.0},
+            'ot': {'rumble': 100.0}, 'map': {}, 'actions': []}
+
+
+def fix_profile(p):
+    """Fill in anything missing (older / hand-edited profiles)."""
+    d = new_profile()
+    for k, v in d.items():
+        if k not in p:
+            p[k] = v
+        elif isinstance(v, dict):
+            for kk, vv in v.items():
+                p[k].setdefault(kk, vv)
+    return p
+
+
+def res(path):
+    base = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, path)
+
+
+def kind_of(name):
+    n = (name or '').lower()
+    if 'gamesir' in n or 'g7' in n:
+        return 'g7se'
+    if 'elite' in n:
+        return 'elite' if '2' in n else 'elite1'
+    if '360' in n:
+        return 'x360'
+    if 'series' in n:
+        return 'series'
+    if 'xbox' in n or 'xinput' in n:
+        return 'one'
+    if 'edge' in n and ('dualsense' in n or 'ps5' in n):
+        return 'edge'
+    if 'dualsense' in n or 'ps5' in n:
+        return 'ds5'
+    if 'dualshock' in n or 'ps4' in n or 'wireless controller' in n or 'playstation' in n or 'sony' in n:
+        return 'ds4'
+    if 'pro controller' in n or 'nintendo' in n or 'switch' in n:
+        return 'switch'
+    return 'one'
+
+
+def src_of(kind, i):
+    """Photo hotspot index -> source button name (None if it is not a real input)."""
+    if i <= 16:
+        return SRC[i]
+    ps = kind in ('ds4', 'ds5', 'edge')
+    if i == 17:
+        if ps:
+            return 'Touchpad'
+        return 'P1' if kind in ('elite', 'elite1', 'g7se') else 'Share'
+    if kind == 'edge' and 18 <= i <= 21:
+        return 'P%d' % (i - 17)
+    if kind in ('elite', 'elite1') and 18 <= i <= 20:
+        return 'P%d' % (i - 16)
+    if kind == 'g7se' and i == 18:
+        return 'P2'
+    if i == 25:
+        return 'Share'
+    return None
+
+
+# ---------------------------------------------------------------- stick / trigger math
+def curve(m, c):
+    n = c['curve']
+    if n == 'Enhanced Precision':
+        return m * .5 if m < .4 else (m - .2 if m < .75 else 1.8 * m - .8)
+    if n == 'Quadratic':
+        return m * m
+    if n == 'Cubic':
+        return m ** 3
+    if n == 'Easeout Quad':
+        return 1 - (1 - m) ** 2
+    if n == 'Easeout Cubic':
+        return 1 - (1 - m) ** 3
+    if n == 'Custom':
+        return m ** max(.05, c['exp'])
+    return m
+
+
+def shape(m, c):
+    """Dead zone -> max zone -> curve -> anti dead zone -> sensitivity -> max output (all 0..1)."""
+    d = c['dz'] / 100.0
+    z = max(c['mz'] / 100.0, d + .001)
+    a = c['adz'] / 100.0
+    if m <= d:
+        return 0.0
+    m = min(1.0, (m - d) / (z - d))
+    m = curve(m, c)
+    m = a + m * (1 - a)
+    return max(0.0, min(1.0, m * c['sens'])) * c['mo'] / 100.0
+
+
+class Stick:
+    def __init__(self):
+        self.px = self.py = 0.0
+        self.hold = 0.0
+        self.lx = self.ly = 0.0
+
+    def process(self, x, y, c, now):
+        """x right+, y DOWN+ (SDL style). Returns the same convention."""
+        if c['asb']:
+            if math.hypot(x - self.px, y - self.py) * 127 > c['asbd'] and math.hypot(x, y) < math.hypot(self.px, self.py):
+                self.hold = now + c['asbt'] / 1000.0
+            self.px, self.py = x, y
+            if now < self.hold:
+                return 0.0, 0.0
+        x += c['xo'] / 100.0
+        y += c['yo'] / 100.0
+        if c['inv']:
+            y = -y
+        if c['rot']:
+            r = math.radians(c['rot'])
+            x, y = x * math.cos(r) - y * math.sin(r), x * math.sin(r) + y * math.cos(r)
+        y = max(-1.0, min(1.0, y * c['vs'] / 100.0))
+        x = max(-1.0, min(1.0, x))
+        if c['dzt'] == 'Axial':
+            ox = math.copysign(shape(abs(x), c), x)
+            oy = math.copysign(shape(abs(y), c), y)
+        else:
+            m = math.hypot(x, y)
+            if m < 1e-6:
+                ox = oy = 0.0
+            else:
+                o = shape(min(1.0, m), c)
+                if c['sq']:
+                    q = max(abs(x), abs(y))
+                    ox, oy = x / q * o, y / q * o
+                else:
+                    ox, oy = x / m * o, y / m * o
+        if c['fuzz'] > 0 and math.hypot(ox - self.lx, oy - self.ly) < c['fuzz'] / 1000.0:
+            return self.lx, self.ly
+        self.lx, self.ly = ox, oy
+        return ox, oy
+
+
+def trigger(v, c):
+    if c['tsm'] == 'Hair Trigger':
+        return 1.0 if v > max(.02, c['dz'] / 100.0) else 0.0
+    return shape(v, c)
+
+
+def route(pressed, lt, rt, prof, now):
+    """Apply remaps + turbo. Returns {output name: 0..1}."""
+    out = {}
+    cmap = prof.get('map', {})
+    turbo = set()
+    for a in prof.get('actions', []):
+        if a.get('type') == 'Turbo' and a.get('src') in pressed:
+            on = int(now * max(1.0, a.get('hz', 10)) * 2) % 2 == 0
+            t = a.get('target', a['src'])
+            out[t] = max(out.get(t, 0.0), 1.0 if on else 0.0)
+            turbo.add(a['src'])
+    for s in SRC:
+        if s == 'LT':
+            v = lt
+        elif s == 'RT':
+            v = rt
+        else:
+            v = 1.0 if s in pressed else 0.0
+        if v <= 0 or s in turbo:
+            continue
+        t = cmap.get(s, 'Default')
+        if t == 'Unbound':
+            continue
+        if t == 'Default':
+            t = s if s in OUT_NAMES else None
+        if t:
+            out[t] = max(out.get(t, 0.0), v)
+    return out
+
+
+# ---------------------------------------------------------------- reading controllers
+_sdl = {}
+
+
+def _setup_sdl(hidapi_xbox=True):
+    os.environ.setdefault('SDL_VIDEODRIVER', 'dummy')
+    os.environ['PYGAME_HIDE_SUPPORT_PROMPT'] = '1'
+    os.environ['SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS'] = '1'
+    if hidapi_xbox:
+        os.environ.setdefault('SDL_JOYSTICK_HIDAPI_XBOX', '1')
+    db = res('gamecontrollerdb.txt')
+    if os.path.exists(db):
+        os.environ['SDL_GAMECONTROLLERCONFIG_FILE'] = db
+    import pygame
+    from pygame._sdl2 import controller as sdlc
+    pygame.display.init()
+    pygame.joystick.init()
+    sdlc.init()
+    _sdl['pg'] = pygame
+    _sdl['c'] = sdlc
+    S = sdlc
+    _sdl['btn'] = {'A': S.CONTROLLER_BUTTON_A, 'B': S.CONTROLLER_BUTTON_B, 'X': S.CONTROLLER_BUTTON_X,
+                   'Y': S.CONTROLLER_BUTTON_Y, 'LB': S.CONTROLLER_BUTTON_LEFTSHOULDER,
+                   'RB': S.CONTROLLER_BUTTON_RIGHTSHOULDER, 'View': S.CONTROLLER_BUTTON_BACK,
+                   'Menu': S.CONTROLLER_BUTTON_START, 'LS click': S.CONTROLLER_BUTTON_LEFTSTICK,
+                   'RS click': S.CONTROLLER_BUTTON_RIGHTSTICK, 'D-pad Up': S.CONTROLLER_BUTTON_DPAD_UP,
+                   'D-pad Down': S.CONTROLLER_BUTTON_DPAD_DOWN, 'D-pad Left': S.CONTROLLER_BUTTON_DPAD_LEFT,
+                   'D-pad Right': S.CONTROLLER_BUTTON_DPAD_RIGHT, 'Guide': S.CONTROLLER_BUTTON_GUIDE,
+                   'Share': 15, 'P1': 16, 'P2': 17, 'P3': 18, 'P4': 19, 'Touchpad': 20}
+    _sdl['ax'] = (S.CONTROLLER_AXIS_LEFTX, S.CONTROLLER_AXIS_LEFTY, S.CONTROLLER_AXIS_RIGHTX,
+                  S.CONTROLLER_AXIS_RIGHTY, S.CONTROLLER_AXIS_TRIGGERLEFT, S.CONTROLLER_AXIS_TRIGGERRIGHT)
+
+
+def _clamp(v):
+    return max(-1.0, min(1.0, v))
+
+
+class Pad:
+    def __init__(self, name, ctrl=None, joy=None):
+        self.name, self.c, self.j = name, ctrl, joy
+        self.kind = kind_of(name)
+        self.rum = (0, 0)
+        self.stick_l, self.stick_r = Stick(), Stick()
+
+    def attached(self):
+        try:
+            return bool(self.c.attached()) if self.c else bool(self.j.get_init())
+        except Exception:
+            return False
+
+    def close(self):
+        try:
+            (self.c or self.j).quit()
+        except Exception:
+            pass
+
+    def read(self):
+        if self.c:
+            return self._read_gc()
+        return self._read_raw()
+
+    def _read_gc(self):
+        g, a = self.c.get_button, self.c.get_axis
+        pressed = set()
+        for s, b in _sdl['btn'].items():
+            try:
+                if g(b):
+                    pressed.add(s)
+            except Exception:
+                pass
+        ax = _sdl['ax']
+        lx, ly, rx, ry = (_clamp(a(ax[i]) / 32768.0) for i in range(4))
+        lt = max(0.0, min(1.0, a(ax[4]) / 32767.0))
+        rt = max(0.0, min(1.0, a(ax[5]) / 32767.0))
+        return pressed, lx, ly, rx, ry, lt, rt
+
+    def _read_raw(self):  # best guess for pads SDL does not know
+        j = self.j
+        n = j.get_numaxes()
+        ax = lambda i: j.get_axis(i) if i < n else 0.0
+        names = ['A', 'B', 'X', 'Y', 'LB', 'RB', 'View', 'Menu', 'LS click', 'RS click']
+        nb = j.get_numbuttons()
+        pressed = {names[i] for i in range(min(nb, 10)) if j.get_button(i)}
+        if j.get_numhats():
+            hx, hy = j.get_hat(0)
+            if hy > 0: pressed.add('D-pad Up')
+            if hy < 0: pressed.add('D-pad Down')
+            if hx < 0: pressed.add('D-pad Left')
+            if hx > 0: pressed.add('D-pad Right')
+        lt = (ax(4) + 1) / 2 if n >= 6 else 0.0
+        rt = (ax(5) + 1) / 2 if n >= 6 else 0.0
+        return pressed, _clamp(ax(0)), _clamp(ax(1)), _clamp(ax(2)), _clamp(ax(3)), lt, rt
+
+
+# ---------------------------------------------------------------- virtual controller
+class VPad:
+    DS4_DPAD = {(1, 0, 0, 0): 'NORTH', (1, 0, 0, 1): 'NORTHEAST', (0, 0, 0, 1): 'EAST', (0, 1, 0, 1): 'SOUTHEAST',
+                (0, 1, 0, 0): 'SOUTH', (0, 1, 1, 0): 'SOUTHWEST', (0, 0, 1, 0): 'WEST', (1, 0, 1, 0): 'NORTHWEST'}
+
+    def __init__(self, kind, flip_ds4_y=False):
+        import vgamepad as vg
+        self.vg, self.kind, self.flip = vg, kind, flip_ds4_y
+        self.rum = (0, 0)
+        self.held = set()
+        if kind == 'ds4':
+            self.pad = vg.VDS4Gamepad()
+            B = vg.DS4_BUTTONS
+            self.bmap = {'A': B.DS4_BUTTON_CROSS, 'B': B.DS4_BUTTON_CIRCLE, 'X': B.DS4_BUTTON_SQUARE,
+                         'Y': B.DS4_BUTTON_TRIANGLE, 'LB': B.DS4_BUTTON_SHOULDER_LEFT,
+                         'RB': B.DS4_BUTTON_SHOULDER_RIGHT, 'View': B.DS4_BUTTON_SHARE,
+                         'Menu': B.DS4_BUTTON_OPTIONS, 'LS click': B.DS4_BUTTON_THUMB_LEFT,
+                         'RS click': B.DS4_BUTTON_THUMB_RIGHT}
+        else:
+            self.pad = vg.VX360Gamepad()
+            X = vg.XUSB_BUTTON
+            self.bmap = {'A': X.XUSB_GAMEPAD_A, 'B': X.XUSB_GAMEPAD_B, 'X': X.XUSB_GAMEPAD_X, 'Y': X.XUSB_GAMEPAD_Y,
+                         'LB': X.XUSB_GAMEPAD_LEFT_SHOULDER, 'RB': X.XUSB_GAMEPAD_RIGHT_SHOULDER,
+                         'View': X.XUSB_GAMEPAD_BACK, 'Menu': X.XUSB_GAMEPAD_START,
+                         'LS click': X.XUSB_GAMEPAD_LEFT_THUMB, 'RS click': X.XUSB_GAMEPAD_RIGHT_THUMB,
+                         'D-pad Up': X.XUSB_GAMEPAD_DPAD_UP, 'D-pad Down': X.XUSB_GAMEPAD_DPAD_DOWN,
+                         'D-pad Left': X.XUSB_GAMEPAD_DPAD_LEFT, 'D-pad Right': X.XUSB_GAMEPAD_DPAD_RIGHT,
+                         'Guide': X.XUSB_GAMEPAD_GUIDE}
+        try:
+            self.pad.register_notification(callback_function=self._cb)
+        except Exception:
+            pass
+
+    def _cb(self, client, target, large, small, led, user):
+        self.rum = (large, small)
+
+    def send(self, out, lx, ly, rx, ry):
+        """lx..ry in -1..1, y DOWN positive (SDL) - converted here."""
+        p, vg = self.pad, self.vg
+        for name, btn in self.bmap.items():
+            on = out.get(name, 0.0) >= .5
+            if on and name not in self.held:
+                p.press_button(button=btn)
+                self.held.add(name)
+            elif not on and name in self.held:
+                p.release_button(button=btn)
+                self.held.discard(name)
+        lt, rt = out.get('LT', 0.0), out.get('RT', 0.0)
+        p.left_trigger_float(value_float=lt)
+        p.right_trigger_float(value_float=rt)
+        sy = 1.0 if (self.kind == 'ds4' and self.flip) else -1.0
+        p.left_joystick_float(x_value_float=lx, y_value_float=sy * ly)
+        p.right_joystick_float(x_value_float=rx, y_value_float=sy * ry)
+        if self.kind == 'ds4':
+            B = vg.DS4_BUTTONS
+            for name, btn in (('LT', B.DS4_BUTTON_TRIGGER_LEFT), ('RT', B.DS4_BUTTON_TRIGGER_RIGHT)):
+                on = out.get(name, 0.0) >= .5
+                if on and name not in self.held:
+                    p.press_button(button=btn)
+                    self.held.add(name)
+                elif not on and name in self.held:
+                    p.release_button(button=btn)
+                    self.held.discard(name)
+            d = self.DS4_DPAD.get(tuple(int(out.get(k, 0) >= .5) for k in
+                                         ('D-pad Up', 'D-pad Down', 'D-pad Left', 'D-pad Right')), 'NONE')
+            p.directional_pad(direction=getattr(vg.DS4_DPAD_DIRECTIONS, 'DS4_BUTTON_DPAD_' + d))
+            sp = vg.DS4_SPECIAL_BUTTONS.DS4_SPECIAL_BUTTON_PS
+            if out.get('Guide', 0) >= .5 and 'Guide' not in self.held:
+                p.press_special_button(special_button=sp)
+                self.held.add('Guide')
+            elif out.get('Guide', 0) < .5 and 'Guide' in self.held:
+                p.release_special_button(special_button=sp)
+                self.held.discard('Guide')
+        p.update()
+
+    def close(self):
+        try:
+            self.pad.reset()
+            self.pad.update()
+            self.pad.unregister_notification()
+        except Exception:
+            pass
+        self.pad = None
+
+
+# ---------------------------------------------------------------- engine thread
+class Engine(threading.Thread):
+    def __init__(self, provider, log, hidapi_xbox=True):
+        super().__init__(daemon=True)
+        self.provider = provider          # provider(slot) -> (profile dict, output kind or None)
+        self.log = log
+        self.hidapi_xbox = hidapi_xbox
+        self.hz = 250
+        self.flip_ds4_y = False
+        self.alive = True
+        self.pads = []
+        self.vpads = {}
+        self.vfail = {}
+        self.suppress = 0.0
+        self.snap = {'pads': [], 'hz': 0, 'error': ''}
+
+    def stop(self):
+        self.alive = False
+
+    # -- device handling
+    def _add(self, idx, is_gc):
+        if time.time() < self.suppress:
+            self.log('Ignored a new device that appeared while the virtual controller was starting (that is our own).')
+            return
+        pg, S = _sdl['pg'], _sdl['c']
+        try:
+            if is_gc:
+                name = S.name_forindex(idx) or 'Controller'
+                c = S.Controller(idx)
+                pad = Pad(name, ctrl=c)
+            else:
+                j = pg.joystick.Joystick(idx)
+                pad = Pad(j.get_name(), joy=j)
+        except Exception as e:
+            self.log('Could not open controller %s: %r' % (idx, e))
+            return
+        self.pads.append(pad)
+        self.log('Controller connected: %s (%s)' % (pad.name, pad.kind))
+
+    def _events(self):
+        pg, S = _sdl['pg'], _sdl['c']
+        for ev in pg.event.get():
+            if ev.type == pg.CONTROLLERDEVICEADDED:
+                self._add(ev.device_index, True)
+            elif ev.type == pg.JOYDEVICEADDED and not S.is_controller(ev.device_index):
+                self._add(ev.device_index, False)
+        for p in list(self.pads):
+            if not p.attached():
+                self.pads.remove(p)
+                p.close()
+                self.log('Controller removed: %s' % p.name)
+
+    def _vpad_for(self, slot, want):
+        vp = self.vpads.get(slot)
+        if vp and (want is None or vp.kind != want):
+            vp.close()
+            self.vpads.pop(slot)
+            vp = None
+            self.log('Virtual controller for slot %d stopped.' % (slot + 1))
+        if want and not vp and time.time() > self.vfail.get(slot, 0):
+            try:
+                self.suppress = time.time() + 3.0
+                vp = VPad(want, self.flip_ds4_y)
+                self.vpads[slot] = vp
+                self.log('Virtual %s controller started for slot %d.' % ('DualShock 4' if want == 'ds4' else 'Xbox 360', slot + 1))
+            except Exception as e:
+                self.vfail[slot] = time.time() + 5
+                self.log('Could not start the virtual controller: %r - is the driver installed? Settings tab > Install controller driver' % e)
+        return vp
+
+    # -- main loop
+    def run(self):
+        try:
+            _setup_sdl(self.hidapi_xbox)
+            if sys.platform == 'win32':
+                import ctypes
+                ctypes.windll.winmm.timeBeginPeriod(1)
+            self._loop()
+        except Exception:
+            self.snap = {'pads': [], 'hz': 0, 'error': traceback.format_exc()}
+            self.log('Engine stopped with an error:\n' + traceback.format_exc())
+
+    def _loop(self):
+        nxt = time.perf_counter()
+        n, t0 = 0, nxt
+        hz_now = 0
+        while self.alive:
+            now = time.perf_counter()
+            self._events()
+            snaps = []
+            for slot, pad in enumerate(self.pads[:4]):
+                try:
+                    pressed, lx, ly, rx, ry, lt, rt = pad.read()
+                    prof, want = self.provider(slot)
+                    ox, oy = pad.stick_l.process(lx, ly, prof['ls'], now)
+                    px, py = pad.stick_r.process(rx, ry, prof['rs'], now)
+                    plt, prt = trigger(lt, prof['l2']), trigger(rt, prof['r2'])
+                    out = route(pressed, plt, prt, prof, now)
+                    vp = self._vpad_for(slot, want)
+                    if vp:
+                        vp.send(out, ox, oy, px, py)
+                        if vp.rum != pad.rum and pad.c:
+                            pad.rum = vp.rum
+                            k = prof['ot']['rumble'] / 100.0
+                            try:
+                                if vp.rum == (0, 0):
+                                    pad.c.stop_rumble()
+                                else:
+                                    pad.c.rumble(min(1.0, vp.rum[0] / 255.0 * k), min(1.0, vp.rum[1] / 255.0 * k), 5000)
+                            except Exception:
+                                pass
+                    snaps.append({'slot': slot, 'name': pad.name, 'kind': pad.kind, 'pressed': pressed,
+                                  'raw': (lx, ly, rx, ry, lt, rt), 'proc': (ox, oy, px, py, plt, prt),
+                                  'out': bool(vp)})
+                except Exception as e:
+                    self.log('Error reading %s: %r' % (pad.name, e))
+            for slot in list(self.vpads):          # controller unplugged -> drop its virtual pad
+                if slot >= len(self.pads):
+                    self.vpads.pop(slot).close()
+            n += 1
+            if now - t0 >= 1.0:
+                hz_now, n, t0 = n / (now - t0), 0, now
+            self.snap = {'pads': snaps, 'hz': hz_now, 'error': ''}
+            period = 1.0 / max(30, self.hz)
+            nxt += period
+            d = nxt - time.perf_counter()
+            if d > 0.002:
+                time.sleep(d - 0.0015)
+            while time.perf_counter() < nxt:
+                pass
+            if time.perf_counter() - nxt > 0.1:
+                nxt = time.perf_counter()
+        for vp in self.vpads.values():
+            vp.close()

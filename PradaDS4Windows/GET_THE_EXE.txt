@@ -1,0 +1,15 @@
+GET THE .EXE WITHOUT INSTALLING PYTHON (free, about 10 minutes, one time)
+GitHub builds the exe for you on its own Windows computer.
+
+1. Go to github.com, log in (free account), click + > New repository.
+   Name it prada, choose Public, click Create repository.
+2. Click "uploading an existing file". Unzip this zip, open the PradaDS4Windows folder,
+   drag EVERYTHING inside it into the page (app.py, engine.py, assets folder, ...). Click Commit changes.
+3. Click Add file > Create new file. In the name box type exactly:  .github/workflows/build.yml
+   Open build.yml from this zip with Notepad, copy all of it, paste it into the big box, click Commit changes.
+4. Click the Actions tab > "Build exe" > wait 3-6 minutes for the green check
+   (if it did not start: click Run workflow).
+5. Click the finished run > scroll to Artifacts > download PradaDS4Windows.
+   Unzip it: PradaDS4Windows.exe is your program. Double-click it. No Python needed.
+6. First run: Settings tab > "Install controller driver (ViGEmBus)", accept, restart Windows.
+   Then install HidHide and hide your real controller (see README.txt), allow PradaDS4Windows.exe.
