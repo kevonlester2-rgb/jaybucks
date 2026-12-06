@@ -14,7 +14,6 @@ from tkinter import colorchooser, font as tkfont, simpledialog, ttk
 from PIL import Image, ImageDraw, ImageFilter, ImageTk
 
 import engine as E
-import hidhide
 
 try:                                   # crisp text and widgets on 4K / scaled screens
     ctypes.windll.shcore.SetProcessDpiAwareness(2)
@@ -23,6 +22,56 @@ except Exception:
         ctypes.windll.user32.SetProcessDPIAware()
     except Exception:
         pass
+
+
+class hidhide:
+    """HidHide helper (built in, so no extra file is needed). Hides your real controller from games."""
+    CANDIDATES = [r'C:\Program Files\Nefarius Software Solutions\HidHide\x64\HidHideCLI.exe',
+                  r'C:\Program Files\Nefarius Software Solutions\HidHide\HidHideCLI.exe']
+
+    @staticmethod
+    def cli():
+        for p in hidhide.CANDIDATES:
+            if os.path.exists(p):
+                return p
+        return None
+
+    @staticmethod
+    def installed():
+        return hidhide.cli() is not None
+
+    @staticmethod
+    def run(*args):
+        c = hidhide.cli()
+        if not c:
+            return None, 'HidHide is not installed'
+        try:
+            r = subprocess.run([c] + list(args), capture_output=True, text=True, timeout=10,
+                               creationflags=0x08000000 if sys.platform == 'win32' else 0)
+            return r.returncode, (r.stdout or '') + (r.stderr or '')
+        except Exception as e:
+            return None, repr(e)
+
+    @staticmethod
+    def cloak_on():
+        rc, out = hidhide.run('--cloak-state')
+        if rc is None:
+            return None
+        o = out.strip().lower()
+        return o.startswith('true') or o.startswith('on') or ' true' in o
+
+    @staticmethod
+    def set_cloak(on):
+        return hidhide.run('--cloak-on' if on else '--cloak-off')
+
+    @staticmethod
+    def app_registered(path):
+        rc, out = hidhide.run('--app-list')
+        return rc is not None and path.lower() in out.lower()
+
+    @staticmethod
+    def register_app(path):
+        return hidhide.run('--app-reg', path)
 
 DATA = os.path.join(os.environ.get('APPDATA') or os.path.expanduser('~'), 'PradaDS4Windows')
 os.makedirs(DATA, exist_ok=True)
