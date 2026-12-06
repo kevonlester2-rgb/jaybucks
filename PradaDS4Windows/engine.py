@@ -12,6 +12,8 @@ import threading
 import time
 import traceback
 
+import winput
+
 SRC = ['A', 'B', 'X', 'Y', 'LB', 'RB', 'LT', 'RT', 'View', 'Menu', 'LS click', 'RS click',
        'D-pad Up', 'D-pad Down', 'D-pad Left', 'D-pad Right', 'Guide', 'Share', 'Touchpad',
        'P1', 'P2', 'P3', 'P4']
@@ -20,14 +22,14 @@ TARGETS = ['Default', 'Unbound'] + OUT_NAMES
 CURVES = ['Linear', 'Enhanced Precision', 'Quadratic', 'Cubic', 'Easeout Quad', 'Easeout Cubic', 'Custom']
 
 STICK_DEF = dict(dzt='Radial', dz=0.0, mz=100.0, adz=0.0, mo=100.0, vs=100.0, sens=1.0, curve='Linear',
-                 exp=1.0, sq=0, rot=0.0, fuzz=0.0, asb=0, asbd=135.0, asbt=5.0, xo=0.0, yo=0.0, inv=0)
+                 exp=1.0, sq=0, om='Controls', rot=0.0, fuzz=0.0, asb=0, asbd=135.0, asbt=5.0, xo=0.0, yo=0.0, inv=0)
 TRIG_DEF = dict(dz=0.0, mz=100.0, adz=0.0, mo=100.0, sens=1.0, curve='Linear', exp=1.0, tsm='Disabled')
 
 
 def new_profile():
     return {'ls': dict(STICK_DEF), 'rs': dict(STICK_DEF), 'l2': dict(TRIG_DEF), 'r2': dict(TRIG_DEF),
             'lb': {'mode': 'Static color', 'r': 0, 'g': 200, 'b': 60, 'bright': 100.0, 'speed': 50.0},
-            'ot': {'rumble': 100.0}, 'map': {}, 'actions': []}
+            'ot': {'rumble': 100.0, 'mouse': 1500.0}, 'map': {}, 'smap': {}, 'actions': []}
 
 
 def fix_profile(p):
@@ -170,17 +172,79 @@ def trigger(v, c):
     return shape(v, c)
 
 
-def route(pressed, lt, rt, prof, now):
-    """Apply remaps + turbo. Returns {output name: 0..1}."""
+def macro_out(a, st, pressed, now):
+    """One macro for one frame. Steps: {'op':'press'|'wait','btns':[..],'ms':n}."""
+    steps = a.get('steps', [])
+    total = sum(max(5, s.get('ms', 50)) for s in steps) / 1000.0
+    if not steps or total <= 0:
+        return {}
+    down = a['src'] in pressed
+    rise = down and not st.get('down', False)
+    st['down'] = down
+    mode = a.get('mode', 'Once')
+    if mode == 'Toggle repeat':
+        if rise:
+            st['on'] = not st.get('on', False)
+            st['t0'] = now
+        active = st.get('on', False)
+    elif mode == 'Repeat while held':
+        if rise:
+            st['t0'] = now
+        active = down
+    else:                                   # Once: play to the end even if you let go
+        if rise:
+            st['on'], st['t0'] = True, now
+        active = st.get('on', False)
+        if active and now - st['t0'] >= total:
+            st['on'] = active = False
+    if not active or 't0' not in st:
+        return {}
+    pos = (now - st['t0']) % total
+    acc = 0.0
+    for s in steps:
+        acc += max(5, s.get('ms', 50)) / 1000.0
+        if pos < acc:
+            return {b: 1.0 for b in s.get('btns', [])} if s.get('op') == 'press' else {}
+    return {}
+
+
+def rec_to_steps(rec):
+    """rec = [(time, set of pressed buttons), ...] sampled while recording -> macro steps."""
+    steps = []
+    for i, (t, s) in enumerate(rec):
+        dt = (rec[i + 1][0] - t) if i + 1 < len(rec) else 0.03
+        ms = max(5, int(dt * 1000))
+        btns = sorted(b for b in s if b in OUT_NAMES)
+        op = 'press' if btns else 'wait'
+        if steps and steps[-1]['op'] == op and steps[-1]['btns'] == btns:
+            steps[-1]['ms'] += ms
+        else:
+            steps.append({'op': op, 'btns': btns, 'ms': ms})
+    while steps and steps[0]['op'] == 'wait':
+        steps.pop(0)
+    while steps and steps[-1]['op'] == 'wait':
+        steps.pop()
+    return steps
+
+
+def route(pressed, lt, rt, prof, now, mstate=None):
+    """Apply layers, remaps, keyboard/mouse targets, turbo and macros. Returns {output: 0..1}.
+    Keys starting with K:, KS:, M:, MM: are keyboard / mouse outputs."""
     out = {}
-    cmap = prof.get('map', {})
-    turbo = set()
-    for a in prof.get('actions', []):
+    cmap, smap = prof.get('map', {}), prof.get('smap', {})
+    mstate = {} if mstate is None else mstate
+    shift = any(cmap.get(s) == 'Shift' and s in pressed for s in SRC)
+    quiet = set()                      # trigger buttons used by turbo / macros do not pass through
+    for idx, a in enumerate(prof.get('actions', [])):
         if a.get('type') == 'Turbo' and a.get('src') in pressed:
             on = int(now * max(1.0, a.get('hz', 10)) * 2) % 2 == 0
             t = a.get('target', a['src'])
             out[t] = max(out.get(t, 0.0), 1.0 if on else 0.0)
-            turbo.add(a['src'])
+            quiet.add(a['src'])
+        elif a.get('type') == 'Macro':
+            for t, v in macro_out(a, mstate.setdefault(idx, {}), pressed, now).items():
+                out[t] = max(out.get(t, 0.0), v)
+            quiet.add(a['src'])
     for s in SRC:
         if s == 'LT':
             v = lt
@@ -188,12 +252,22 @@ def route(pressed, lt, rt, prof, now):
             v = rt
         else:
             v = 1.0 if s in pressed else 0.0
-        if v <= 0 or s in turbo:
+        t = smap[s] if (shift and s in smap) else cmap.get(s, 'Default')
+        if t == 'Shift' or s in quiet:
             continue
-        t = cmap.get(s, 'Default')
-        if t == 'Unbound':
+        isd = isinstance(t, dict)
+        if isd and t.get('toggle'):
+            st = mstate.setdefault('tg:' + s, {})
+            down = v >= .5
+            if down and not st.get('d', False):
+                st['on'] = not st.get('on', False)
+            st['d'] = down
+            v = 1.0 if st.get('on') else 0.0
+        if v <= 0 or t == 'Unbound':
             continue
-        if t == 'Default':
+        if isd:
+            t = winput.prefix(t['k'], t.get('scan', 0))
+        elif t == 'Default':
             t = s if s in OUT_NAMES else None
         if t:
             out[t] = max(out.get(t, 0.0), v)
@@ -239,6 +313,8 @@ class Pad:
         self.kind = kind_of(name)
         self.rum = (0, 0)
         self.idx, self.is_gc = -1, False
+        self.mstate = {}
+        self.kbheld = set()
         self.stick_l, self.stick_r = Stick(), Stick()
 
     def attached(self):
@@ -390,10 +466,26 @@ class Engine(threading.Thread):
         self.vpads = {}
         self.vfail = {}
         self.suppress = 0.0
+        self.rt = None
         self.snap = {'pads': [], 'hz': 0, 'error': ''}
 
     def stop(self):
         self.alive = False
+
+    def test_rumble(self, slot, heavy, light):
+        self.rt = (slot, heavy, light)
+
+    def _deliver(self, pad, kb, speed, dt, active):
+        if not active:
+            kb = set()
+        for k in kb - pad.kbheld:
+            winput.press(k)
+        for k in pad.kbheld - kb:
+            winput.release(k)
+        for k in kb:
+            if k.startswith('MM:'):
+                winput.move(k, speed * dt)
+        pad.kbheld = kb
 
     # -- device handling
     def _add(self, idx, is_gc):
@@ -428,6 +520,8 @@ class Engine(threading.Thread):
         for p in list(self.pads):
             if not p.attached():
                 self.pads.remove(p)
+                for k in p.kbheld:
+                    winput.release(k)
                 p.close()
                 self.log('Controller removed: %s' % p.name)
 
@@ -482,7 +576,26 @@ class Engine(threading.Thread):
                     ox, oy = pad.stick_l.process(lx, ly, prof['ls'], now)
                     px, py = pad.stick_r.process(rx, ry, prof['rs'], now)
                     plt, prt = trigger(lt, prof['l2']), trigger(rt, prof['r2'])
-                    out = route(pressed, plt, prt, prof, now)
+                    dt = 1.0 / max(30, self.hz)
+                    speed = prof['ot'].get('mouse', 1500.0)
+                    if want:
+                        if prof['ls'].get('om') == 'Mouse':
+                            winput.move_xy(ox * speed * dt, oy * speed * dt)
+                        if prof['rs'].get('om') == 'Mouse':
+                            winput.move_xy(px * speed * dt, py * speed * dt)
+                    if prof['ls'].get('om') == 'Mouse':
+                        ox = oy = 0.0
+                    if prof['rs'].get('om') == 'Mouse':
+                        px = py = 0.0
+                    out = route(pressed, plt, prt, prof, now, pad.mstate)
+                    self._deliver(pad, {k for k, v in out.items() if ':' in k and v >= .5}, speed, dt, bool(want))
+                    out = {k: v for k, v in out.items() if ':' not in k}
+                    if self.rt and self.rt[0] == slot and pad.c:
+                        try:
+                            pad.c.rumble(self.rt[1], self.rt[2], 600)
+                        except Exception:
+                            pass
+                        self.rt = None
                     vp = self._vpad_for(slot, want)
                     if vp:
                         vp.send(out, ox, oy, px, py)
@@ -517,5 +630,8 @@ class Engine(threading.Thread):
                 pass
             if time.perf_counter() - nxt > 0.1:
                 nxt = time.perf_counter()
+        for p in self.pads:
+            for k in p.kbheld:
+                winput.release(k)
         for vp in self.vpads.values():
             vp.close()
