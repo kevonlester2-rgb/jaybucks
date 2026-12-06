@@ -330,8 +330,7 @@ def _setup_sdl(hidapi_xbox=True):
     os.environ.setdefault('SDL_VIDEODRIVER', 'dummy')
     os.environ['PYGAME_HIDE_SUPPORT_PROMPT'] = '1'
     os.environ['SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS'] = '1'
-    if hidapi_xbox:
-        os.environ.setdefault('SDL_JOYSTICK_HIDAPI_XBOX', '1')
+    os.environ['SDL_JOYSTICK_HIDAPI_XBOX'] = '1' if hidapi_xbox else '0'
     db = res('gamecontrollerdb.txt')
     if os.path.exists(db):
         os.environ['SDL_GAMECONTROLLERCONFIG_FILE'] = db
@@ -355,6 +354,105 @@ def _clamp(v):
     return max(-1.0, min(1.0, v))
 
 
+def kind_from_ids(vid, pid):
+    if vid == 0x3537:
+        return 'g7se'
+    if vid == 0x045e:
+        if pid in (0x028e, 0x028f, 0x02a1, 0x0719):
+            return 'x360'
+        if pid in (0x0b00, 0x0b05, 0x0b22):
+            return 'elite'
+        if pid == 0x02e3:
+            return 'elite1'
+        if pid in (0x0b12, 0x0b13, 0x0b20, 0x0b21):
+            return 'series'
+        return 'one'
+    return None
+
+
+class XI:
+    """Windows' own XInput (what games use for Xbox / GameSir / most PC pads). No SDL needed."""
+    ok = False
+    dll = get = setv = ST = VIB = None
+    BTN = {0x0001: 'D-pad Up', 0x0002: 'D-pad Down', 0x0004: 'D-pad Left', 0x0008: 'D-pad Right', 0x0010: 'Menu',
+           0x0020: 'View', 0x0040: 'LS click', 0x0080: 'RS click', 0x0100: 'LB', 0x0200: 'RB', 0x0400: 'Guide',
+           0x1000: 'A', 0x2000: 'B', 0x4000: 'X', 0x8000: 'Y'}
+
+    @classmethod
+    def load(cls):
+        if cls.ok:
+            return True
+        if sys.platform != 'win32':
+            return False
+        try:
+            import ctypes
+            for n in ('xinput1_4', 'xinput1_3', 'xinput9_1_0'):
+                try:
+                    cls.dll = ctypes.WinDLL(n)
+                    break
+                except OSError:
+                    continue
+            else:
+                return False
+
+            class GP(ctypes.Structure):
+                _fields_ = [('wButtons', ctypes.c_ushort), ('bLeftTrigger', ctypes.c_ubyte),
+                            ('bRightTrigger', ctypes.c_ubyte), ('sThumbLX', ctypes.c_short),
+                            ('sThumbLY', ctypes.c_short), ('sThumbRX', ctypes.c_short), ('sThumbRY', ctypes.c_short)]
+
+            class ST(ctypes.Structure):
+                _fields_ = [('dwPacketNumber', ctypes.c_uint32), ('Gamepad', GP)]
+
+            class VIB(ctypes.Structure):
+                _fields_ = [('wLeftMotorSpeed', ctypes.c_ushort), ('wRightMotorSpeed', ctypes.c_ushort)]
+            cls.ST, cls.VIB = ST, VIB
+            try:                                   # XInputGetStateEx (ordinal 100) also reports the Xbox button
+                f = cls.dll[100]
+            except Exception:
+                f = cls.dll.XInputGetState
+            f.argtypes, f.restype = [ctypes.c_uint32, ctypes.POINTER(ST)], ctypes.c_uint32
+            cls.get = f
+            cls.setv = cls.dll.XInputSetState
+            cls.setv.argtypes, cls.setv.restype = [ctypes.c_uint32, ctypes.POINTER(VIB)], ctypes.c_uint32
+            cls.ok = True
+        except Exception:
+            cls.ok = False
+        return cls.ok
+
+    @classmethod
+    def read(cls, idx):
+        """-> (buttons, lt 0-255, rt 0-255, lx, ly, rx, ry) or None when no controller is at that slot."""
+        import ctypes
+        st = cls.ST()
+        if cls.get(idx, ctypes.byref(st)) != 0:
+            return None
+        g = st.Gamepad
+        return (g.wButtons, g.bLeftTrigger, g.bRightTrigger, g.sThumbLX, g.sThumbLY, g.sThumbRX, g.sThumbRY)
+
+    @classmethod
+    def ids(cls, idx):
+        """Vendor / product id (undocumented XInputGetCapabilitiesEx). None if unavailable."""
+        try:
+            import ctypes
+            f = cls.dll[108]
+            f.argtypes, f.restype = [ctypes.c_uint32] * 3 + [ctypes.c_void_p], ctypes.c_uint32
+            buf = (ctypes.c_ubyte * 64)()
+            if f(1, idx, 0, ctypes.addressof(buf)) == 0:
+                return buf[20] | buf[21] << 8, buf[22] | buf[23] << 8
+        except Exception:
+            pass
+        return None, None
+
+    @classmethod
+    def rumble(cls, idx, left, right):
+        try:
+            import ctypes
+            v = cls.VIB(int(left), int(right))
+            cls.setv(idx, ctypes.byref(v))
+        except Exception:
+            pass
+
+
 class Pad:
     def __init__(self, name, ctrl=None, joy=None):
         self.name, self.c, self.j = name, ctrl, joy
@@ -362,6 +460,7 @@ class Pad:
         self.rum = (0, 0)
         self.idx, self.is_gc = -1, False
         self.rj, self.guid, self.vid, self.pid, self.prev_raw = None, '', None, None, None
+        self.src = 'SDL'
         self.mstate = {}
         self.kbheld = set()
         self.stick_l, self.stick_r = Stick(), Stick()
@@ -401,6 +500,18 @@ class Pad:
         except Exception:
             return {'b': [], 'a': [], 'h': []}
 
+    def rumble(self, low, high, ms=5000):
+        try:
+            self.c.rumble(low, high, ms)
+        except Exception:
+            pass
+
+    def stop_rumble(self):
+        try:
+            self.c.stop_rumble()
+        except Exception:
+            pass
+
     def read(self):
         if self.c:
             return self._read_gc()
@@ -437,6 +548,53 @@ class Pad:
         lt = (ax(4) + 1) / 2 if n >= 6 else 0.0
         rt = (ax(5) + 1) / 2 if n >= 6 else 0.0
         return pressed, _clamp(ax(0)), _clamp(ax(1)), _clamp(ax(2)), _clamp(ax(3)), lt, rt
+
+
+class XPad(Pad):
+    """A controller read straight from Windows XInput."""
+
+    def __init__(self, idx, vid=None, pid=None):
+        super().__init__('Xbox Controller (XInput %d)' % (idx + 1))
+        self.xi, self.vid, self.pid, self.src = idx, vid, pid, 'XInput'
+        self.state, self.connected, self.rstop = None, True, 0.0
+        self.guid = ('%04x:%04x' % (vid, pid)) if vid else ''
+        self.kind = kind_from_ids(vid, pid) or 'one'
+        if self.kind == 'g7se':
+            self.name = 'GameSir G7 SE (XInput %d)' % (idx + 1)
+        self.poll()
+
+    def poll(self):
+        st = XI.read(self.xi)
+        self.connected = st is not None
+        self.state = st
+        if self.rstop and time.time() > self.rstop:
+            self.rstop = 0.0
+            XI.rumble(self.xi, 0, 0)
+
+    def attached(self):
+        return self.connected
+
+    def close(self):
+        XI.rumble(self.xi, 0, 0)
+
+    def rumble(self, low, high, ms=5000):
+        XI.rumble(self.xi, low * 65535, high * 65535)
+        self.rstop = time.time() + ms / 1000.0 if ms < 5000 else 0.0
+
+    def stop_rumble(self):
+        XI.rumble(self.xi, 0, 0)
+
+    def read(self):
+        b, lt, rt, lx, ly, rx, ry = self.state or (0, 0, 0, 0, 0, 0, 0)
+        pressed = {n for m, n in XI.BTN.items() if b & m}
+        return (pressed, _clamp(lx / 32768.0), _clamp(-ly / 32768.0), _clamp(rx / 32768.0), _clamp(-ry / 32768.0),
+                lt / 255.0, rt / 255.0)
+
+    def raw_state(self):
+        b, lt, rt, lx, ly, rx, ry = self.state or (0, 0, 0, 0, 0, 0, 0)
+        return {'b': [(b >> i) & 1 for i in range(16)],
+                'a': [round(lx / 32768.0, 3), round(ly / 32768.0, 3), round(rx / 32768.0, 3), round(ry / 32768.0, 3),
+                      round(lt / 255.0, 3), round(rt / 255.0, 3)], 'h': []}
 
 
 # ---------------------------------------------------------------- virtual controller
@@ -526,11 +684,13 @@ class VPad:
 
 # ---------------------------------------------------------------- engine thread
 class Engine(threading.Thread):
-    def __init__(self, provider, log, hidapi_xbox=True):
+    def __init__(self, provider, log, sdl_xbox=False):
         super().__init__(daemon=True)
         self.provider = provider          # provider(slot) -> (profile dict, output kind or None)
         self.log = log
-        self.hidapi_xbox = hidapi_xbox
+        self.hidapi_xbox = sdl_xbox
+        self.use_xi = (not sdl_xbox) and XI.load()
+        self.xi_ignore, self.xi_before, self.xi_next = set(), set(), 0.0
         self.hz = 250
         self.flip_ds4_y = False
         self.alive = True
@@ -583,6 +743,9 @@ class Engine(threading.Thread):
             return
         pad.idx, pad.is_gc = idx, is_gc
         pad.setup_raw()
+        if self.use_xi and pad.guid.startswith('78696e707574'):      # an XInput pad: we read it natively instead
+            pad.close()
+            return
         self.pads.append(pad)
         self.log('Controller connected: %s (%s)' % (pad.name, pad.kind))
 
@@ -600,6 +763,25 @@ class Engine(threading.Thread):
                     winput.release(k)
                 p.close()
                 self.log('Controller removed: %s' % p.name)
+
+    def _scan_xinput(self):
+        known = {p.xi for p in self.pads if isinstance(p, XPad)}
+        for idx in range(4):
+            st = XI.read(idx)
+            if idx in self.xi_ignore:
+                if st is None:
+                    self.xi_ignore.discard(idx)
+                continue
+            if idx in known or st is None:
+                continue
+            if time.time() < self.suppress and idx not in self.xi_before:      # that is our own virtual pad
+                self.xi_ignore.add(idx)
+                continue
+            vid, pid = XI.ids(idx)
+            pad = XPad(idx, vid, pid)
+            self.pads.append(pad)
+            self.log('Controller connected: %s (%s) via Windows XInput%s' % (
+                pad.name, pad.kind, (' [%04x:%04x]' % (vid, pid)) if vid else ''))
 
     def _learned_pressed(self, pad, raw):
         out = set()
@@ -635,7 +817,12 @@ class Engine(threading.Thread):
         if want and not vp and time.time() > self.vfail.get(slot, 0):
             try:
                 self.suppress = time.time() + 3.0
+                self.xi_before = {p.xi for p in self.pads if isinstance(p, XPad)}
                 vp = VPad(want, self.flip_ds4_y)
+                try:
+                    self.xi_ignore.add(vp.pad.get_index())
+                except Exception:
+                    pass
                 self.vpads[slot] = vp
                 self.log('Virtual %s controller started for slot %d.' % ('DualShock 4' if want == 'ds4' else 'Xbox 360', slot + 1))
             except Exception as e:
@@ -668,6 +855,13 @@ class Engine(threading.Thread):
         while self.alive:
             now = time.perf_counter()
             self._events()
+            if self.use_xi:
+                if time.time() >= self.xi_next:
+                    self.xi_next = time.time() + 1.0
+                    self._scan_xinput()
+                for p in self.pads:
+                    if isinstance(p, XPad):
+                        p.poll()
             snaps = []
             for slot, pad in enumerate(self.pads[:4]):
                 try:
@@ -693,27 +887,21 @@ class Engine(threading.Thread):
                     out = route(pressed, plt, prt, prof, now, pad.mstate)
                     self._deliver(pad, {k for k, v in out.items() if ':' in k and v >= .5}, speed, dt, bool(want))
                     out = {k: v for k, v in out.items() if ':' not in k}
-                    if self.rt and self.rt[0] == slot and pad.c:
-                        try:
-                            pad.c.rumble(self.rt[1], self.rt[2], 600)
-                        except Exception:
-                            pass
+                    if self.rt and self.rt[0] == slot:
+                        pad.rumble(self.rt[1], self.rt[2], 600)
                         self.rt = None
                     vp = self._vpad_for(slot, want)
                     if vp:
                         vp.send(out, ox, oy, px, py)
-                        if vp.rum != pad.rum and pad.c:
+                        if vp.rum != pad.rum:
                             pad.rum = vp.rum
                             k = prof['ot']['rumble'] / 100.0
-                            try:
-                                if vp.rum == (0, 0):
-                                    pad.c.stop_rumble()
-                                else:
-                                    pad.c.rumble(min(1.0, vp.rum[0] / 255.0 * k), min(1.0, vp.rum[1] / 255.0 * k), 5000)
-                            except Exception:
-                                pass
-                    diag = {'guid': pad.guid, 'vid': pad.vid, 'pid': pad.pid, 'mapped': bool(pad.c), 'raw': raw}
-                    snaps.append({'slot': slot, 'name': pad.name, 'kind': pad.kind, 'pressed': pressed, 'diag': diag,
+                            if vp.rum == (0, 0):
+                                pad.stop_rumble()
+                            else:
+                                pad.rumble(min(1.0, vp.rum[0] / 255.0 * k), min(1.0, vp.rum[1] / 255.0 * k))
+                    diag = {'guid': pad.guid, 'vid': pad.vid, 'pid': pad.pid, 'mapped': bool(pad.c) or pad.src == 'XInput', 'raw': raw}
+                    snaps.append({'slot': slot, 'name': pad.name, 'kind': pad.kind, 'src': pad.src, 'pressed': pressed, 'diag': diag,
                                   'raw': (lx, ly, rx, ry, lt, rt), 'proc': (ox, oy, px, py, plt, prt),
                                   'out': bool(vp)})
                 except Exception as e:
