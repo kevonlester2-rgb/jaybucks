@@ -4,6 +4,8 @@ import json
 import math
 import os
 import queue
+import subprocess
+import sys
 import time
 import ctypes
 import tkinter as tk
@@ -12,6 +14,7 @@ from tkinter import colorchooser, font as tkfont, simpledialog, ttk
 from PIL import Image, ImageDraw, ImageFilter, ImageTk
 
 import engine as E
+import hidhide
 
 try:                                   # crisp text and widgets on 4K / scaled screens
     ctypes.windll.shcore.SetProcessDpiAwareness(2)
@@ -221,9 +224,11 @@ class Pic(tk.Canvas):
             if i in (10, 11):
                 s = self.sticks
                 ox, oy = (s[0], s[1]) if i == 10 else (s[2], s[3])
-                r = self.app.sc(4)
-                self.create_oval(cx + ox * w * .3 - r, cy + oy * h * .3 - r, cx + ox * w * .3 + r,
-                                 cy + oy * h * .3 + r, fill=acc, outline='', tags='hl')
+                r = self.app.sc(7)
+                px, py = cx + ox * w * .45, cy + oy * h * .45
+                if (ox * ox + oy * oy) ** .5 > .12:
+                    self.create_image(px, py, image=self._glow(r * 2.6, r * 2.6, acc, 2), tags='hl')
+                self.create_oval(px - r, py - r, px + r, py + r, fill=acc, outline=th['bg'], width=2, tags='hl')
         for ov in HOT['LBO'].get(self.kind, []):
             x, y, w, *hh = ov
             ow = w / 100.0 * self.W
@@ -724,7 +729,7 @@ class App(tk.Tk):
         self.mlist = None
         self.canv, self.graphs, self.cards, self.sig, self.note, self.rec = [], [], [], None, None, None
         self.logq = queue.Queue()
-        self.cfg = {'theme': 'Green & black', 'poll': 250, 'true_black': False, 'sdl_xbox': False, 'rawmap': {},
+        self.cfg = {'theme': 'Green & black', 'poll': 250, 'true_black': False, 'sdl_xbox': False, 'auto_cloak': True, 'rawmap': {},
                     'flip_ds4_y': False, 'slots': {}, 'auto': []}
         self.profiles = {'default': E.new_profile()}
         self._load()
@@ -815,8 +820,11 @@ class App(tk.Tk):
 
     def _build_controllers(self):
         t = self.tabs['Controllers']
-        ttk.Label(t, text='Plug in a controller or press any button. Click "Start output" so games see your '
-                           'changed controller.', wraplength=1100).pack(anchor='w', padx=8, pady=6)
+        top = ttk.Frame(t)
+        top.pack(fill='x', padx=8, pady=6)
+        ttk.Button(top, text='Check my setup', style='Accent.TButton', command=self.health).pack(side='right')
+        ttk.Label(top, text='Plug in a controller or press any button. Click "Start output" so games see your '
+                            'changed controller.', wraplength=self.sc(1000)).pack(side='left')
         self.cardhost = ttk.Frame(t)
         self.cardhost.pack(fill='both', expand=True, padx=8)
 
@@ -860,6 +868,7 @@ class App(tk.Tk):
                 s['active'] = not s['active']
                 self._btn_text(b, s)
                 self.save()
+                self.apply_cloak()
             btn.configure(command=toggle)
             self._btn_text(btn, sc)
             self.cards.append(card)
@@ -1117,6 +1126,125 @@ class App(tk.Tk):
             self.prof['actions'].pop(self.midx[sel[0]])
             self.build_profile_panels()
 
+    def apply_cloak(self):
+        """Hide the real controller from games only while Prada is feeding them the virtual one."""
+        if not self.cfg.get('auto_cloak') or not hidhide.installed():
+            return
+        on = any(self.slot(i)['active'] for i in range(4))
+        if on and not hidhide.app_registered(sys.executable):
+            hidhide.register_app(sys.executable)
+        hidhide.set_cloak(on)
+        self.say('HidHide: real controller is now %s.' % ('HIDDEN from games (they see the Prada virtual one)' if on else 'visible to games'))
+
+    def _svc_running(self, name):
+        if sys.platform != 'win32':
+            return None
+        try:
+            out = subprocess.run(['sc', 'query', name], capture_output=True, text=True, timeout=5,
+                                 creationflags=0x08000000).stdout
+            return 'RUNNING' in out
+        except Exception:
+            return None
+
+    def health(self, test=None):
+        snap = self.engine.snap
+        pads = snap['pads']
+        it = []
+        if snap.get('error'):
+            it.append(('bad', 'The input engine crashed. Open the Log tab and send me the text.'))
+        if not pads:
+            it.append(('bad', 'No controller detected. Plug it in, press any button, wait 3 seconds, then check again.'))
+        for p in pads:
+            r = p['raw']
+            it.append(('ok', 'Controller %d: %s  (reading via %s)' % (p['slot'] + 1, p['name'], p.get('src', 'SDL'))))
+            it.append(('info', 'Right now: LS %+.2f %+.2f   RS %+.2f %+.2f   LT %.2f   RT %.2f   buttons: %s' % (
+                r[0], r[1], r[2], r[3], r[4], r[5], ', '.join(sorted(p['pressed'])) or 'none')))
+            it.append(('info', 'Move both sticks and pull both triggers, then press Check again: these numbers must change. '
+                               'If they stay 0.00, Windows is not sending them (cable, other mode, or driver problem).'))
+        if snap.get('sdl') is False and snap.get('xi') is not None:
+            it.append(('warn', 'PlayStation / Switch / generic pad support (SDL) did not start. Xbox-style pads still work through XInput.'))
+        if test is not None:
+            if test['works']:
+                it.append(('ok', 'VIRTUAL CONTROLLER TEST PASSED: Windows sees the Prada virtual controller and its buttons, stick and '
+                                 'trigger respond. If a game still says "switch to keyboard and mouse", the problem is on the game side: '
+                                 'HidHide hiding the pad, Steam Input, or the in-game Input Device setting.'))
+            elif not test['driver']:
+                it.append(('bad', 'VIRTUAL CONTROLLER TEST FAILED: the controller driver is missing or broken (%s). Settings tab > '
+                                  '"Install controller driver", finish it, restart Windows, test again.' % test['error']))
+            elif not test['seen']:
+                it.append(('bad', 'VIRTUAL CONTROLLER TEST FAILED: the driver started but Windows never showed the virtual controller. '
+                                  'Restart Windows; if it still fails, reinstall the driver (Settings tab).'))
+            else:
+                it.append(('bad', 'VIRTUAL CONTROLLER TEST FAILED: Windows sees the virtual controller (slot %s) but its inputs '
+                                  'did not register. Send me this report.' % (test['index'] + 1)))
+        sc0 = self.slot(0)
+        it.append(('ok' if sc0['active'] else 'warn',
+                   'Start output is ON for controller 1.' if sc0['active'] else
+                   'Start output is OFF. Games only see the changed controller after you click "Start output".'))
+        vi = self.engine.vinfo
+        if vi['ok'] is False:
+            it.append(('bad', 'The virtual controller could not start: %s  ->  Settings tab > "Install controller driver", '
+                              'finish it, restart Windows.' % vi['error']))
+        elif vi['ok']:
+            it.append(('ok', 'The virtual controller started (games can see it).'))
+        else:
+            it.append(('info', 'Virtual controller not started yet (click Start output to test it).'))
+        v = self._svc_running('ViGEmBus')
+        if v is not None:
+            it.append(('ok' if v else 'bad', 'ViGEmBus driver is running.' if v else
+                       'ViGEmBus driver is NOT installed/running. Settings tab > "Install controller driver", then restart Windows.'))
+        if hidhide.installed():
+            cl = hidhide.cloak_on()
+            reg = hidhide.app_registered(sys.executable)
+            if cl and not sc0['active']:
+                it.append(('bad', 'HidHide is HIDING your real controller from games but Start output is OFF, so games '
+                                  '(like Call of Duty) see NO controller and say "switch to keyboard and mouse". '
+                                  'Click "Show real controller to games" below, or click Start output.'))
+            elif cl:
+                it.append(('ok', 'HidHide is hiding the real controller; games should see only the Prada virtual controller.'))
+            else:
+                it.append(('info', 'HidHide is installed but not hiding anything right now (games can see your real controller).'))
+            if cl and not reg:
+                it.append(('bad', 'Prada is not on the HidHide allow list, so Prada cannot see the controller either. '
+                                  'Click "Allow Prada in HidHide".'))
+        else:
+            it.append(('info', 'HidHide is not installed (optional).'))
+        report = '\n'.join('[%s] %s' % (k.upper(), s) for k, s in it)
+        w = tk.Toplevel(self)
+        w.title('Check my setup')
+        w.configure(bg=self.theme()['bg'])
+        w.transient(self)
+        w.geometry('%dx%d' % (self.sc(900), self.sc(520)))
+        col = {'ok': '#3ddc84', 'warn': '#ffb020', 'bad': '#ff5a5a', 'info': self.theme()['mu']}
+        for k, s in it:
+            tk.Label(w, text=('OK   ' if k == 'ok' else 'FIX  ' if k == 'bad' else 'NOTE ' if k == 'warn' else '     ') + s,
+                     fg=col[k], bg=self.theme()['bg'], justify='left', anchor='w', wraplength=self.sc(850),
+                     font=('Segoe UI', 10)).pack(fill='x', padx=12, pady=3)
+
+        def cp():
+            self.clipboard_clear()
+            self.clipboard_append(report + '\n\n' + self.diag_text())
+            self.say('Report copied. Paste it into the chat.')
+        def hh(fn, msg):
+            def go():
+                fn()
+                self.say(msg)
+                w.destroy()
+                self.health()
+            return go
+        if hidhide.installed():
+            r = ttk.Frame(w)
+            r.pack(pady=6)
+            ttk.Button(r, text='Show real controller to games', command=hh(lambda: hidhide.set_cloak(False),
+                       'HidHide off: games can see your real controller.')).pack(side='left', padx=4)
+            ttk.Button(r, text='Hide real controller from games', command=hh(lambda: hidhide.set_cloak(True),
+                       'HidHide on: games only see the Prada virtual controller.')).pack(side='left', padx=4)
+            ttk.Button(r, text='Allow Prada in HidHide', command=hh(lambda: hidhide.register_app(sys.executable),
+                       'Prada added to the HidHide allow list.')).pack(side='left', padx=4)
+        ttk.Button(w, text='Test the virtual controller (takes 3 seconds)',
+                   command=lambda: (self.say('Testing the virtual controller...'), w.destroy(), self.health(self.engine.selftest()))).pack(pady=4)
+        ttk.Button(w, text='Copy report (send this to me)', style='Accent.TButton', command=cp).pack(pady=12)
+
     def _build_test(self):
         t = self.tabs['Input Test']
         self.tinfo = tk.StringVar(value='No controller found.')
@@ -1313,7 +1441,8 @@ class App(tk.Tk):
         c.bind('<<ComboboxSelected>>', lambda e: (self.cfg.__setitem__('poll', int(pv.get())),
                                                   setattr(self.engine, 'hz', int(pv.get())), self.save()))
         for key, text in (('true_black', 'True black background (two-tone themes; default is a softer charcoal)'),
-                          ('flip_ds4_y', 'DualShock 4 output: flip stick up/down (only if sticks are inverted in a game)')):
+                          ('flip_ds4_y', 'DualShock 4 output: flip stick up/down (only if sticks are inverted in a game)'),
+                          ('auto_cloak', 'Auto-hide my real controller from games while Start output is on, show it again when it stops or Prada closes (needs HidHide)')):
             v = tk.IntVar(value=int(self.cfg[key]))
 
             def cmd(k=key, v=v):
@@ -1540,9 +1669,15 @@ class App(tk.Tk):
             lb = self.provider(c['slot'])[0]['lb']
             col = lb_color(lb, t)
             if p:
-                c['pic'].update_state(p['pressed'], p['proc'][:4], col)
-                c['live'].configure(text='Output to games: %s   Xbox button: %s   Reading via: %s' % (
-                    'ON' if p['out'] else 'off', 'pressed' if 'Guide' in p['pressed'] else 'not pressed', p.get('src', 'SDL')))
+                r = p['raw']
+                pr = set(p['pressed'])
+                if r[4] > .1:
+                    pr.add('LT')
+                if r[5] > .1:
+                    pr.add('RT')
+                c['pic'].update_state(pr, r[:4], col)
+                c['live'].configure(text='Output to games: %s   Reading via: %s\nLS %+.2f %+.2f   RS %+.2f %+.2f   LT %.2f   RT %.2f' % (
+                    'ON' if p['out'] else 'off', p.get('src', 'SDL'), r[0], r[1], r[2], r[3], r[4], r[5]))
             else:
                 c['pic'].update_state(set(), (0, 0, 0, 0), col)
         p0 = next((q for q in pads if q['slot'] == 0), None)
@@ -1555,7 +1690,12 @@ class App(tk.Tk):
         self.ppic.load(look)
         lb = self.prof['lb']
         if p0:
-            self.ppic.update_state(p0['pressed'], p0['proc'][:4], lb_color(lb, t))
+            pr0 = set(p0['pressed'])
+            if p0['raw'][4] > .1:
+                pr0.add('LT')
+            if p0['raw'][5] > .1:
+                pr0.add('RT')
+            self.ppic.update_state(pr0, p0['raw'][:4], lb_color(lb, t))
         else:
             self.ppic.update_state(set(), (0, 0, 0, 0), lb_color(lb, t))
         if self.nb.index(self.nb.select()) == 1 and p0:
@@ -1591,6 +1731,8 @@ class App(tk.Tk):
 
     def close(self):
         self.save()
+        if self.cfg.get('auto_cloak') and hidhide.installed():
+            hidhide.set_cloak(False)        # never leave your controller hidden when Prada is closed
         self.engine.stop()
         self.engine.join(1.0)
         self.destroy()
