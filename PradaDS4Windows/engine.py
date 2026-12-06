@@ -49,9 +49,9 @@ def res(path):
     return os.path.join(base, path)
 
 
-def kind_of(name):
+def kind_of(name, vid=None):
     n = (name or '').lower()
-    if 'gamesir' in n or 'g7' in n:
+    if vid == 0x3537 or 'gamesir' in n or 'g7' in n:
         return 'g7se'
     if 'elite' in n:
         return 'elite' if '2' in n else 'elite1'
@@ -361,6 +361,7 @@ class Pad:
         self.kind = kind_of(name)
         self.rum = (0, 0)
         self.idx, self.is_gc = -1, False
+        self.rj, self.guid, self.vid, self.pid, self.prev_raw = None, '', None, None, None
         self.mstate = {}
         self.kbheld = set()
         self.stick_l, self.stick_r = Stick(), Stick()
@@ -376,6 +377,29 @@ class Pad:
             (self.c or self.j).quit()
         except Exception:
             pass
+
+    def setup_raw(self):
+        """Open the raw joystick view of this device (for the Input Test / learn-a-button features)."""
+        try:
+            self.rj = self.c.as_joystick() if self.c else self.j
+            g = self.rj.get_guid()
+            self.guid = g
+            self.vid = int(g[10:12] + g[8:10], 16)
+            self.pid = int(g[18:20] + g[16:18], 16)
+        except Exception:
+            pass
+        self.kind = kind_of(self.name, self.vid)
+
+    def raw_state(self):
+        r = self.rj
+        if r is None:
+            return {'b': [], 'a': [], 'h': []}
+        try:
+            return {'b': [int(r.get_button(i)) for i in range(r.get_numbuttons())],
+                    'a': [round(r.get_axis(i), 3) for i in range(r.get_numaxes())],
+                    'h': [tuple(r.get_hat(i)) for i in range(r.get_numhats())]}
+        except Exception:
+            return {'b': [], 'a': [], 'h': []}
 
     def read(self):
         if self.c:
@@ -515,6 +539,9 @@ class Engine(threading.Thread):
         self.vfail = {}
         self.suppress = 0.0
         self.rt = None
+        self.rawmap = {}          # {controller name: {target: {'b': index} or {'h': [hat, x, y]}}}
+        self.learn = None         # target name while 'learn a button' is waiting
+        self.learned = None       # (controller name, target, spec) once a press was seen
         self.snap = {'pads': [], 'hz': 0, 'error': ''}
 
     def stop(self):
@@ -555,6 +582,7 @@ class Engine(threading.Thread):
             self.log('Could not open controller %s: %r' % (idx, e))
             return
         pad.idx, pad.is_gc = idx, is_gc
+        pad.setup_raw()
         self.pads.append(pad)
         self.log('Controller connected: %s (%s)' % (pad.name, pad.kind))
 
@@ -572,6 +600,30 @@ class Engine(threading.Thread):
                     winput.release(k)
                 p.close()
                 self.log('Controller removed: %s' % p.name)
+
+    def _learned_pressed(self, pad, raw):
+        out = set()
+        for tgt, sp in self.rawmap.get(pad.name, {}).items():
+            if 'b' in sp and sp['b'] < len(raw['b']) and raw['b'][sp['b']]:
+                out.add(tgt)
+            elif 'h' in sp and sp['h'][0] < len(raw['h']) and tuple(raw['h'][sp['h'][0]]) == tuple(sp['h'][1:]):
+                out.add(tgt)
+        return out
+
+    def _learn_check(self, pad, raw):
+        prev, pad.prev_raw = pad.prev_raw, raw
+        if not self.learn or prev is None:
+            return
+        for i, v in enumerate(raw['b']):
+            if v and i < len(prev['b']) and not prev['b'][i]:
+                self.learned = (pad.name, self.learn, {'b': i})
+                self.learn = None
+                return
+        for hi, h in enumerate(raw['h']):
+            if h != (0, 0) and hi < len(prev['h']) and prev['h'][hi] != h:
+                self.learned = (pad.name, self.learn, {'h': [hi, h[0], h[1]]})
+                self.learn = None
+                return
 
     def _vpad_for(self, slot, want):
         vp = self.vpads.get(slot)
@@ -620,6 +672,9 @@ class Engine(threading.Thread):
             for slot, pad in enumerate(self.pads[:4]):
                 try:
                     pressed, lx, ly, rx, ry, lt, rt = pad.read()
+                    raw = pad.raw_state()
+                    pressed = pressed | self._learned_pressed(pad, raw)
+                    self._learn_check(pad, raw)
                     prof, want = self.provider(slot)
                     ox, oy = pad.stick_l.process(lx, ly, prof['ls'], now)
                     px, py = pad.stick_r.process(rx, ry, prof['rs'], now)
@@ -657,7 +712,8 @@ class Engine(threading.Thread):
                                     pad.c.rumble(min(1.0, vp.rum[0] / 255.0 * k), min(1.0, vp.rum[1] / 255.0 * k), 5000)
                             except Exception:
                                 pass
-                    snaps.append({'slot': slot, 'name': pad.name, 'kind': pad.kind, 'pressed': pressed,
+                    diag = {'guid': pad.guid, 'vid': pad.vid, 'pid': pad.pid, 'mapped': bool(pad.c), 'raw': raw}
+                    snaps.append({'slot': slot, 'name': pad.name, 'kind': pad.kind, 'pressed': pressed, 'diag': diag,
                                   'raw': (lx, ly, rx, ry, lt, rt), 'proc': (ox, oy, px, py, plt, prt),
                                   'out': bool(vp)})
                 except Exception as e:
