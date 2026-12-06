@@ -724,14 +724,14 @@ class App(tk.Tk):
         self.mlist = None
         self.canv, self.graphs, self.cards, self.sig, self.note, self.rec = [], [], [], None, None, None
         self.logq = queue.Queue()
-        self.cfg = {'theme': 'Green & black', 'poll': 250, 'true_black': False, 'hidapi_xbox': True, 'rawmap': {},
+        self.cfg = {'theme': 'Green & black', 'poll': 250, 'true_black': False, 'sdl_xbox': False, 'rawmap': {},
                     'flip_ds4_y': False, 'slots': {}, 'auto': []}
         self.profiles = {'default': E.new_profile()}
         self._load()
         self.cur = 'default' if 'default' in self.profiles else next(iter(self.profiles))
         for i in range(4):
             self.slot(i)
-        self.engine = E.Engine(self.provider, self.log, self.cfg['hidapi_xbox'])
+        self.engine = E.Engine(self.provider, self.log, self.cfg['sdl_xbox'])
         self.engine.hz = self.cfg['poll']
         self.engine.rawmap = self.cfg['rawmap']
         self.engine.flip_ds4_y = self.cfg['flip_ds4_y']
@@ -1173,9 +1173,9 @@ class App(tk.Tk):
             return 'No controller found.'
         d = p['diag']
         vp = ('%04x:%04x' % (d['vid'], d['pid'])) if d['vid'] is not None else 'unknown'
-        return ('Controller: %s\nDetected as: %s\nVendor:Product = %s\nGUID: %s\nKnown to SDL as a standard controller: %s\n'
+        return ('Controller: %s\nReading via: %s\nDetected as: %s\nVendor:Product = %s\nGUID: %s\nKnown to SDL as a standard controller: %s\n'
                 'Raw buttons: %d  axes: %d  hats: %d\nPressed now: %s\nRaw buttons down: %s' % (
-                    p['name'], KINDS.get(p['kind'], p['kind']), vp, d['guid'], 'yes' if d['mapped'] else 'NO',
+                    p['name'], p.get('src', 'SDL'), KINDS.get(p['kind'], p['kind']), vp, d['guid'], 'yes' if d['mapped'] else 'NO',
                     len(d['raw']['b']), len(d['raw']['a']), len(d['raw']['h']), ', '.join(sorted(p['pressed'])) or '-',
                     [i for i, v in enumerate(d['raw']['b']) if v]))
 
@@ -1322,9 +1322,10 @@ class App(tk.Tk):
                 self.apply_theme()
                 self.save()
             ttk.Checkbutton(f, text=text, variable=v, command=cmd).pack(anchor='w', pady=2)
-        v = tk.IntVar(value=int(self.cfg['hidapi_xbox']))
-        ttk.Checkbutton(f, text='Better Xbox support: Xbox button + Elite paddles (restart the app to apply)', variable=v,
-                        command=lambda: (self.cfg.__setitem__('hidapi_xbox', bool(v.get())), self.save())).pack(anchor='w', pady=2)
+        v = tk.IntVar(value=int(self.cfg['sdl_xbox']))
+        ttk.Checkbutton(f, text='Advanced: read Xbox pads through SDL instead of Windows XInput (restart the app; only '
+                                'for Elite paddles / Xbox button - can break third-party pads)', variable=v,
+                        command=lambda: (self.cfg.__setitem__('sdl_xbox', bool(v.get())), self.save())).pack(anchor='w', pady=2)
         ttk.Button(f, text='Install controller driver (ViGEmBus)', command=self.install_driver).pack(anchor='w', pady=8)
         ttk.Label(f, wraplength=760, text='\nIMPORTANT: so games do not see your real controller AND the virtual one, hide '
                   'the real one with HidHide (see README.txt). Settings live here: %s' % DATA).pack(anchor='w')
@@ -1540,8 +1541,8 @@ class App(tk.Tk):
             col = lb_color(lb, t)
             if p:
                 c['pic'].update_state(p['pressed'], p['proc'][:4], col)
-                c['live'].configure(text='Output to games: %s   Xbox button: %s' % (
-                    'ON' if p['out'] else 'off', 'pressed' if 'Guide' in p['pressed'] else 'not pressed'))
+                c['live'].configure(text='Output to games: %s   Xbox button: %s   Reading via: %s' % (
+                    'ON' if p['out'] else 'off', 'pressed' if 'Guide' in p['pressed'] else 'not pressed', p.get('src', 'SDL')))
             else:
                 c['pic'].update_state(set(), (0, 0, 0, 0), col)
         p0 = next((q for q in pads if q['slot'] == 0), None)
