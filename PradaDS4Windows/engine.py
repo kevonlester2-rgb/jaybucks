@@ -444,6 +444,23 @@ class XI:
         return None, None
 
     @classmethod
+    def battery(cls, idx):
+        """(type, level): type 1 = wired cable, 2/3 = battery (wireless / Bluetooth), 0xFF unknown."""
+        try:
+            import ctypes
+
+            class BI(ctypes.Structure):
+                _fields_ = [('t', ctypes.c_ubyte), ('l', ctypes.c_ubyte)]
+            f = cls.dll.XInputGetBatteryInformation
+            f.argtypes, f.restype = [ctypes.c_uint32, ctypes.c_ubyte, ctypes.POINTER(BI)], ctypes.c_uint32
+            b = BI()
+            if f(idx, 0, ctypes.byref(b)) == 0:
+                return b.t, b.l
+        except Exception:
+            pass
+        return None
+
+    @classmethod
     def rumble(cls, idx, left, right):
         try:
             import ctypes
@@ -454,6 +471,25 @@ class XI:
 
 
 class Pad:
+    def conn_text(self):
+        """'Wired (USB cable)' or 'Wireless / Bluetooth, battery full' (cached for 3 s)."""
+        if time.time() < getattr(self, '_ct', 0):
+            return self._conn
+        self._ct = time.time() + 3.0
+        self._conn = self._conn_now()
+        return self._conn
+
+    def _conn_now(self):
+        try:
+            lvl = str(self.rj.get_power_level()).lower()
+        except Exception:
+            return 'Connected'
+        if lvl == 'wired':
+            return 'Wired (USB cable)'
+        if lvl in ('unknown', ''):
+            return 'Connected'
+        return 'Wireless / Bluetooth, battery %s' % lvl
+
     def __init__(self, name, ctrl=None, joy=None):
         self.name, self.c, self.j = name, ctrl, joy
         self.kind = kind_of(name)
@@ -562,6 +598,17 @@ class XPad(Pad):
         if self.kind == 'g7se':
             self.name = 'GameSir G7 SE (XInput %d)' % (idx + 1)
         self.poll()
+
+    def _conn_now(self):
+        b = XI.battery(self.xi)
+        if not b:
+            return 'Connected'
+        t, lv = b
+        if t == 1:
+            return 'Wired (USB cable)'
+        if t in (2, 3):
+            return 'Wireless / Bluetooth, battery %s' % ['empty', 'low', 'medium', 'full'][min(lv, 3)]
+        return 'Connected'
 
     def poll(self):
         st = XI.read(self.xi)
@@ -967,7 +1014,7 @@ class Engine(threading.Thread):
                             else:
                                 pad.rumble(min(1.0, vp.rum[0] / 255.0 * k), min(1.0, vp.rum[1] / 255.0 * k))
                     diag = {'guid': pad.guid, 'vid': pad.vid, 'pid': pad.pid, 'mapped': bool(pad.c) or pad.src == 'XInput', 'raw': raw}
-                    snaps.append({'slot': slot, 'name': pad.name, 'kind': pad.kind, 'src': pad.src, 'pressed': pressed, 'diag': diag,
+                    snaps.append({'slot': slot, 'name': pad.name, 'kind': pad.kind, 'src': pad.src, 'conn': pad.conn_text(), 'pressed': pressed, 'diag': diag,
                                   'raw': (lx, ly, rx, ry, lt, rt), 'proc': (ox, oy, px, py, plt, prt),
                                   'out': bool(vp)})
                 except Exception as e:
