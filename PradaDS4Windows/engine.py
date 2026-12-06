@@ -208,6 +208,54 @@ def macro_out(a, st, pressed, now):
     return {}
 
 
+def steps_to_events(steps):
+    """Steps -> editor events: ['down'|'up', name] and ['wait', ms]."""
+    ev, held = [], set()
+    for s in steps:
+        tgt = set(s.get('btns', [])) if s.get('op') == 'press' else set()
+        for b in sorted(held - tgt):
+            ev.append(['up', b])
+        for b in sorted(tgt - held):
+            ev.append(['down', b])
+        held = tgt
+        ev.append(['wait', int(s.get('ms', 50))])
+    for b in sorted(held):
+        ev.append(['up', b])
+    return ev
+
+
+def events_to_steps(ev, default_ms=30):
+    """Editor events -> steps the engine plays. An event with no wait after it lasts default_ms."""
+    steps, held, i = [], set(), 0
+
+    def push(ms):
+        btns = sorted(held)
+        steps.append({'op': 'press' if btns else 'wait', 'btns': btns, 'ms': max(5, int(ms))})
+    while i < len(ev):
+        kind, val = ev[i]
+        if kind == 'wait':
+            push(val)
+            i += 1
+            continue
+        if kind == 'down':
+            held.add(val)
+        else:
+            held.discard(val)
+        if i + 1 < len(ev) and ev[i + 1][0] == 'wait':
+            push(ev[i + 1][1])
+            i += 2
+        else:
+            push(default_ms)
+            i += 1
+    out = []
+    for s in steps:
+        if out and out[-1]['op'] == s['op'] and out[-1]['btns'] == s['btns']:
+            out[-1]['ms'] += s['ms']
+        else:
+            out.append(s)
+    return out
+
+
 def rec_to_steps(rec):
     """rec = [(time, set of pressed buttons), ...] sampled while recording -> macro steps."""
     steps = []
