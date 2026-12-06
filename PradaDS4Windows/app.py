@@ -7,7 +7,7 @@ import queue
 import time
 import ctypes
 import tkinter as tk
-from tkinter import colorchooser, font as tkfont, ttk
+from tkinter import colorchooser, font as tkfont, simpledialog, ttk
 
 from PIL import Image, ImageDraw, ImageFilter, ImageTk
 
@@ -24,6 +24,7 @@ except Exception:
 DATA = os.path.join(os.environ.get('APPDATA') or os.path.expanduser('~'), 'PradaDS4Windows')
 os.makedirs(DATA, exist_ok=True)
 CFG_FILE = os.path.join(DATA, 'config.json')
+PRESET_FILE = os.path.join(DATA, 'macro_presets.json')
 PRF_FILE = os.path.join(DATA, 'profiles.json')
 HOT = json.load(open(E.res('assets/hotspots.json')))
 
@@ -400,8 +401,7 @@ class ActionDialog(tk.Toplevel):
         Slider(f, 'Light', self.rum, 'light', 0, 100, 1).pack(fill='x', padx=8, pady=2)
         ttk.Button(f, text='Test rumble', command=lambda: self.app.engine.test_rumble(
             0, self.rum['heavy'] / 100.0, self.rum['light'] / 100.0)).pack(anchor='w', padx=8, pady=4)
-        self.recb = ttk.Button(f, text='Record A Macro', command=self.rec_toggle)
-        self.recb.pack(fill='x', padx=8, pady=(12, 8))
+        ttk.Button(f, text='Record A Macro', command=self.open_macro).pack(fill='x', padx=8, pady=(12, 8))
 
     # ---- actions
     def target_map(self):
@@ -434,25 +434,275 @@ class ActionDialog(tk.Toplevel):
         self.app.fill_tree()
         self.update_cur()
 
-    def rec_toggle(self):
-        if self.app.rec is None:
-            self.app.rec = []
-            self.recb.configure(text='Stop recording')
-            self.app.say('Recording... press buttons on your controller, then click Stop recording.')
-        else:
-            steps = E.rec_to_steps(self.app.rec)
-            self.app.rec = None
-            self.recb.configure(text='Record A Macro')
-            if steps:
-                self.app.prof['actions'].append({'type': 'Macro', 'name': 'macro ' + self.src, 'src': self.src,
-                                                 'mode': 'Once', 'steps': steps})
-                self.app.build_profile_panels()
-                self.app.say('Macro saved on %s (%d steps). Edit it in Special Actions.' % (self.src, len(steps)))
+    def open_macro(self):
+        idx = next((i for i, a in enumerate(self.app.prof['actions'])
+                    if a.get('type') == 'Macro' and a.get('src') == self.src), None)
+        self.app.open_macro(self.src, self.label, idx)
 
     def close(self):
         self.app.rec = None
         self.app.dlg = None
         self.destroy()
+
+
+MODE_LBL = {'Once': 'Play Once', 'Repeat while held': 'Repeat While Held', 'Toggle repeat': 'Toggle Repeat'}
+MODE_VAL = {v: k for k, v in MODE_LBL.items()}
+KEYSYM = {'space': 'Space', 'Return': 'Enter', 'KP_Enter': 'NumEnter', 'BackSpace': 'BkSpace', 'Tab': 'Tab',
+          'Escape': 'Esc', 'Shift_L': 'LShift', 'Shift_R': 'RShift', 'Control_L': 'LCtrl', 'Control_R': 'RCtrl',
+          'Alt_L': 'LAlt', 'Alt_R': 'RAlt', 'Caps_Lock': 'Caps', 'Left': 'Left', 'Right': 'Right', 'Up': 'Up',
+          'Down': 'Down', 'Insert': 'Ins', 'Delete': 'Del', 'Home': 'Home', 'End': 'End', 'Prior': 'PgUp',
+          'Next': 'PgDn', 'grave': '`', 'minus': '-', 'equal': '=', 'bracketleft': '[', 'bracketright': ']',
+          'backslash': '\\', 'semicolon': ';', 'apostrophe': "'", 'comma': ',', 'period': '.', 'slash': '/',
+          'Win_L': 'LWin', 'Win_R': 'RWin', 'Super_L': 'LWin', 'Super_R': 'RWin'}
+for _i in range(1, 13):
+    KEYSYM['F%d' % _i] = 'F%d' % _i
+
+
+def ev_text(ev):
+    kind, v = ev
+    if kind == 'wait':
+        return 'Wait %d ms' % v
+    nm = ('Key ' + v.split(':', 1)[1]) if v.startswith(('K:', 'KS:')) else (v.split(':', 1)[1] if v.startswith('M:') else v)
+    return '%s %s' % (nm, 'Down' if kind == 'down' else 'Up')
+
+
+def load_presets():
+    try:
+        return json.load(open(PRESET_FILE))
+    except Exception:
+        return {}
+
+
+class MacroEditor(tk.Toplevel):
+    """DS4Windows-style macro editor: Macro Order list, Record, Insert Wait, presets, play mode."""
+
+    def __init__(self, app, src, label, idx=None):
+        super().__init__(app)
+        self.app, self.src, self.label, self.idx = app, src, label, idx
+        sc = app.sc
+        self.title('Select action for %s' % label)
+        self.configure(bg=app.theme()['bg'])
+        self.geometry('%dx%d' % (min(sc(1180), self.winfo_screenwidth() - 40), min(sc(720), self.winfo_screenheight() - 80)))
+        self.transient(app)
+        self.protocol('WM_DELETE_WINDOW', self.close)
+        act = app.prof['actions'][idx] if idx is not None and idx < len(app.prof['actions']) else None
+        self.events = [list(e) for e in (act.get('events') or E.steps_to_events(act.get('steps', [])))] if act else []
+        self.recording, self.last, self.prev, self.held_keys = False, None, set(), set()
+        self.mode = tk.StringVar(value=MODE_LBL.get(act.get('mode') if act else 'Once', 'Play Once'))
+        self.delays = tk.IntVar(value=1)
+        self.name = tk.StringVar(value=act.get('name') if act else 'macro ' + src)
+        main = ttk.Frame(self)
+        main.pack(fill='both', expand=True, padx=sc(8), pady=sc(6))
+        main.columnconfigure(0, weight=1)
+        main.rowconfigure(1, weight=1)
+        head = ttk.Frame(main)
+        head.grid(row=0, column=0, sticky='ew')
+        ttk.Label(head, text='Macro Order').pack(side='left')
+        ttk.Label(head, text='Use Keyboard/Mouse + Controller 1 to record').pack(side='right')
+        self.lb = tk.Listbox(main, font=('Segoe UI', 11), activestyle='none', exportselection=False)
+        self.lb.grid(row=1, column=0, sticky='nsew', pady=(sc(4), 0))
+        app.canv.append(self.lb)
+        self.lb.bind('<Double-1>', self.edit_wait)
+        self.lb.bind('<Delete>', self.del_selected)
+        for btn, nm in ((1, 'Mouse Left'), (2, 'Mouse Middle'), (3, 'Mouse Right')):
+            self.lb.bind('<ButtonPress-%d>' % btn, lambda e, n=nm: self.mouse(n, True))
+            self.lb.bind('<ButtonRelease-%d>' % btn, lambda e, n=nm: self.mouse(n, False))
+        self.bind('<KeyPress>', lambda e: self.on_key(e, True))
+        self.bind('<KeyRelease>', lambda e: self.on_key(e, False))
+        side = ttk.Frame(main)
+        side.grid(row=0, column=1, rowspan=2, sticky='n', padx=(sc(10), 0))
+        r = ttk.Frame(side)
+        r.pack(fill='x', pady=2)
+        ttk.Button(r, text='Save', command=self.save).pack(side='left', expand=True, fill='x', padx=(0, 3))
+        ttk.Button(r, text='Cancel', command=self.close).pack(side='left', expand=True, fill='x')
+        self.recb = ttk.Button(side, text='Record', style='Accent.TButton', command=self.toggle_rec)
+        self.recb.pack(fill='x', pady=sc(8))
+        ttk.Button(side, text='Clear', command=self.clear).pack(anchor='e', pady=2)
+        r = ttk.Frame(side)
+        r.pack(fill='x', pady=sc(8))
+        ttk.Button(r, text='Load Preset', command=self.load_preset).pack(side='left', expand=True, fill='x', padx=(0, 3))
+        ttk.Button(r, text='Save Preset', command=self.save_preset).pack(side='left', expand=True, fill='x')
+        ttk.Button(side, text='Insert Wait', command=self.insert_wait).pack(fill='x', pady=2)
+        ttk.Checkbutton(side, text='Record Delays', variable=self.delays).pack(pady=sc(8))
+        ttk.Label(side, text='Double click on a wait to edit the time', wraplength=sc(250)).pack(anchor='w', pady=(0, sc(6)))
+        ttk.Combobox(side, textvariable=self.mode, values=list(MODE_VAL), state='readonly').pack(fill='x')
+        ttk.Label(side, text='Name').pack(anchor='w', pady=(sc(14), 0))
+        ttk.Entry(side, textvariable=self.name).pack(fill='x')
+        ttk.Label(side, text='Trigger button: %s' % src).pack(anchor='w', pady=(sc(10), 0))
+        ttk.Label(side, wraplength=sc(250), text='Tip: keys you press while this window is active, and mouse '
+                  'clicks inside the list, are recorded too.').pack(anchor='w', pady=sc(8))
+        self.refresh()
+
+    def refresh(self, select=None):
+        self.lb.delete(0, 'end')
+        for e in self.events:
+            self.lb.insert('end', ev_text(e))
+        if select is not None and self.events:
+            select = max(0, min(select, len(self.events) - 1))
+            self.lb.selection_set(select)
+            self.lb.see(select)
+
+    # ---- recording
+    def _add(self, kind, val):
+        now = time.time()
+        if self.delays.get() and self.last is not None:
+            gap = int((now - self.last) * 1000)
+            if gap >= 10:
+                self.events.append(['wait', gap])
+        self.last = now
+        self.events.append([kind, val])
+        self.refresh(len(self.events) - 1)
+
+    def feed(self, pressed):
+        if not self.recording:
+            return
+        for b in sorted(pressed - self.prev):
+            self._add('down', b)
+        for b in sorted(self.prev - pressed):
+            self._add('up', b)
+        self.prev = set(pressed)
+
+    def on_key(self, e, down):
+        if not self.recording:
+            return None
+        name = KEYSYM.get(e.keysym) or (e.keysym.upper() if len(e.keysym) == 1 and e.keysym.isalnum() else None)
+        if not name:
+            return None
+        k = 'K:' + name
+        if down:
+            if k in self.held_keys:
+                return 'break'
+            self.held_keys.add(k)
+            self._add('down', k)
+        elif k in self.held_keys:
+            self.held_keys.discard(k)
+            self._add('up', k)
+        return 'break'
+
+    def mouse(self, name, down):
+        if not self.recording:
+            return None
+        k = 'M:' + name
+        if down:
+            self.held_keys.add(k)
+            self._add('down', k)
+        elif k in self.held_keys:
+            self.held_keys.discard(k)
+            self._add('up', k)
+        return 'break'
+
+    def toggle_rec(self):
+        if not self.recording:
+            self.recording, self.last, self.prev, self.held_keys = True, None, set(), set()
+            self.recb.configure(text='Stop')
+            self.focus_force()
+            self.app.say('Recording... press buttons on controller 1 (or keys), then click Stop.')
+        else:
+            self.stop_rec()
+
+    def stop_rec(self):
+        if self.recording:
+            for b in sorted(self.prev):
+                self._add('up', b)
+            for k in sorted(self.held_keys):
+                self._add('up', k)
+            self.recording, self.prev, self.held_keys = False, set(), set()
+            self.recb.configure(text='Record')
+
+    # ---- editing
+    def clear(self):
+        self.events.clear()
+        self.refresh()
+
+    def insert_wait(self):
+        sel = self.lb.curselection()
+        at = sel[0] + 1 if sel else len(self.events)
+        self.events.insert(at, ['wait', 100])
+        self.refresh(at)
+
+    def edit_wait(self, e=None):
+        sel = self.lb.curselection()
+        if not sel or self.events[sel[0]][0] != 'wait':
+            return
+        v = simpledialog.askinteger('Edit wait', 'Wait time in milliseconds:', initialvalue=self.events[sel[0]][1],
+                                    minvalue=1, maxvalue=600000, parent=self)
+        if v:
+            self.events[sel[0]][1] = v
+            self.refresh(sel[0])
+
+    def del_selected(self, e=None):
+        sel = self.lb.curselection()
+        if sel and not self.recording:
+            self.events.pop(sel[0])
+            self.refresh(sel[0])
+
+    def save_preset(self):
+        n = simpledialog.askstring('Save Preset', 'Preset name:', parent=self)
+        if n and self.events:
+            p = load_presets()
+            p[n.strip()] = [list(x) for x in self.events]
+            json.dump(p, open(PRESET_FILE, 'w'), indent=1)
+            self.app.say('Preset "%s" saved.' % n.strip())
+
+    def load_preset(self):
+        p = load_presets()
+        if not p:
+            self.app.say('No presets saved yet. Use Save Preset first.')
+            return
+        w = tk.Toplevel(self)
+        w.title('Load Preset')
+        w.configure(bg=self.app.theme()['bg'])
+        w.transient(self)
+        lb = tk.Listbox(w, height=10, width=34, exportselection=False)
+        lb.pack(padx=10, pady=10)
+        self.app.canv.append(lb)
+        names = sorted(p)
+        for n in names:
+            lb.insert('end', n)
+
+        def do_load():
+            sel = lb.curselection()
+            if sel:
+                self.events = [list(x) for x in p[names[sel[0]]]]
+                self.refresh(0)
+                w.destroy()
+
+        def do_del():
+            sel = lb.curselection()
+            if sel:
+                p.pop(names[sel[0]], None)
+                json.dump(p, open(PRESET_FILE, 'w'), indent=1)
+                w.destroy()
+        r = ttk.Frame(w)
+        r.pack(pady=(0, 10))
+        ttk.Button(r, text='Load', style='Accent.TButton', command=do_load).pack(side='left', padx=4)
+        ttk.Button(r, text='Delete', command=do_del).pack(side='left', padx=4)
+        ttk.Button(r, text='Close', command=w.destroy).pack(side='left', padx=4)
+
+    def save(self):
+        self.stop_rec()
+        steps = E.events_to_steps(self.events)
+        if not steps:
+            self.app.say('The macro is empty - record something or use Insert Wait first.')
+            return
+        act = {'type': 'Macro', 'name': self.name.get().strip() or 'macro ' + self.src, 'src': self.src,
+               'mode': MODE_VAL[self.mode.get()], 'steps': steps, 'events': [list(e) for e in self.events]}
+        acts = self.app.prof['actions']
+        if self.idx is not None and self.idx < len(acts):
+            acts[self.idx] = act
+        else:
+            acts.append(act)
+        self.app.say('Macro saved on %s (%s). Press Save on the Profiles tab to keep it.' % (self.src, self.mode.get()))
+        self.close()
+        self.app.build_profile_panels()
+
+    def close(self):
+        self.stop_rec()
+        self.app.macroed = None
+        try:
+            self.destroy()
+        except tk.TclError:
+            pass
 
 
 class App(tk.Tk):
@@ -470,7 +720,8 @@ class App(tk.Tk):
                 pass
         self.geometry('%dx%d' % (min(self.sc(1400), self.winfo_screenwidth() - 60),
                                  min(self.sc(880), self.winfo_screenheight() - 90)))
-        self.pics, self.dlg, self._tsig = [], None, None
+        self.pics, self.dlg, self._tsig, self.macroed = [], None, None, None
+        self.mlist = None
         self.canv, self.graphs, self.cards, self.sig, self.note, self.rec = [], [], [], None, None, None
         self.logq = queue.Queue()
         self.cfg = {'theme': 'Green & black', 'poll': 250, 'true_black': False, 'hidapi_xbox': True,
@@ -542,7 +793,7 @@ class App(tk.Tk):
     def _build(self):
         self.nb = ttk.Notebook(self)
         self.nb.pack(fill='both', expand=True, padx=6, pady=6)
-        names = ['Controllers', 'Profiles', 'Controller Look', 'Auto Profiles', 'Settings', 'Log']
+        names = ['Controllers', 'Profiles', 'Macros', 'Controller Look', 'Auto Profiles', 'Settings', 'Log']
         self.tabs = {}
         for n in names:
             f = ttk.Frame(self.nb)
@@ -550,6 +801,7 @@ class App(tk.Tk):
             self.tabs[n] = f
         self._build_controllers()
         self._build_profiles()
+        self._build_macros()
         self._build_look()
         self._build_auto()
         self._build_settings()
@@ -697,6 +949,8 @@ class App(tk.Tk):
         Slider(f, 'Mouse Speed (px/sec)', self.prof['ot'], 'mouse', 100, 6000, 10).pack(fill='x', padx=8, pady=4)
         ttk.Label(f, text='Gyro, touchpad and real lightbar LEDs are not in this version.').pack(anchor='w', padx=8, pady=6)
         self.fill_tree()
+        if self.mlist is not None:
+            self.refresh_macros()
         self.apply_theme()
 
     def fields(self, parent, store, sch):
@@ -763,92 +1017,15 @@ class App(tk.Tk):
             refresh()
         ttk.Button(r, text='Add turbo', command=add_turbo).pack(side='left', padx=6)
 
-        # --- macro
-        mf = ttk.LabelFrame(f, text=' Macro ')
-        mf.pack(fill='x', padx=8, pady=6)
-        steps = []
-        r1 = ttk.Frame(mf)
-        r1.pack(fill='x', padx=6, pady=4)
-        nm, trig, mode = tk.StringVar(value='my macro'), tk.StringVar(value='P1'), tk.StringVar(value='Once')
-        ttk.Label(r1, text='Name').pack(side='left')
-        ttk.Entry(r1, textvariable=nm, width=14).pack(side='left', padx=3)
-        ttk.Label(r1, text='Trigger button').pack(side='left', padx=(8, 0))
-        ttk.Combobox(r1, textvariable=trig, values=E.SRC, state='readonly', width=9).pack(side='left', padx=3)
-        ttk.Label(r1, text='Mode').pack(side='left', padx=(8, 0))
-        ttk.Combobox(r1, textvariable=mode, values=['Once', 'Repeat while held', 'Toggle repeat'], state='readonly',
-                     width=16).pack(side='left', padx=3)
-        sl = tk.Listbox(mf, height=7)
-        sl.pack(fill='x', padx=6, pady=4)
-        self.canv.append(sl)
+        ttk.Label(f, wraplength=520, text='Macros now have their own editor: open the Macros tab (or click a button '
+                  'on the photo, then Record A Macro). Double-click a macro above to edit it.').pack(anchor='w', padx=8, pady=8)
 
-        def srefresh():
-            sl.delete(0, 'end')
-            for s in steps:
-                sl.insert('end', ('Press ' + '+'.join(s['btns']) if s['op'] == 'press' else 'Wait') + '  for %d ms' % s['ms'])
-        r2 = ttk.Frame(mf)
-        r2.pack(fill='x', padx=6)
-        op, bt, ms = tk.StringVar(value='Press'), tk.StringVar(value='A'), tk.StringVar(value='50')
-        ttk.Combobox(r2, textvariable=op, values=['Press', 'Wait'], state='readonly', width=6).pack(side='left')
-        ttk.Combobox(r2, textvariable=bt, values=E.OUT_NAMES, width=14).pack(side='left', padx=3)
-        ttk.Label(r2, text='(type A+B to press two together)').pack(side='left')
-        ttk.Spinbox(r2, from_=5, to=60000, increment=10, width=7, textvariable=ms).pack(side='left', padx=3)
-        ttk.Label(r2, text='ms').pack(side='left')
-
-        def add_step():
-            try:
-                d = max(5, int(float(ms.get())))
-            except ValueError:
-                d = 50
-            if op.get() == 'Wait':
-                steps.append({'op': 'wait', 'btns': [], 'ms': d})
-            else:
-                names = [x.strip() for x in bt.get().split('+') if x.strip()]
-                if not names or any(n not in E.OUT_NAMES for n in names):
-                    self.say('Unknown button. Use names like A, B, LB, D-pad Up. Join with +')
-                    return
-                steps.append({'op': 'press', 'btns': names, 'ms': d})
-            srefresh()
-        ttk.Button(r2, text='Add step', command=add_step).pack(side='left', padx=6)
-        r3 = ttk.Frame(mf)
-        r3.pack(fill='x', padx=6, pady=4)
-
-        def del_step():
-            for i in reversed(sl.curselection()):
-                steps.pop(i)
-            srefresh()
-
-        def clear():
-            steps.clear()
-            srefresh()
-        rec_btn = ttk.Button(r3, text='Record from controller')
-
-        def toggle_rec():
-            if self.rec is None:
-                self.rec = []
-                rec_btn.configure(text='Stop recording')
-                self.say('Recording... press the buttons you want, then click Stop recording.')
-            else:
-                steps[:] = E.rec_to_steps(self.rec)
-                self.rec = None
-                rec_btn.configure(text='Record from controller')
-                srefresh()
-                self.say('Recorded %d steps. Change them if you like, then Save macro.' % len(steps))
-        rec_btn.configure(command=toggle_rec)
-        rec_btn.pack(side='left')
-        ttk.Button(r3, text='Remove step', command=del_step).pack(side='left', padx=4)
-        ttk.Button(r3, text='Clear', command=clear).pack(side='left')
-
-        def save_macro():
-            if not steps:
-                self.say('Add or record some steps first.')
-                return
-            P['actions'].append({'type': 'Macro', 'name': nm.get().strip() or 'macro', 'src': trig.get(),
-                                 'mode': mode.get(), 'steps': [dict(s) for s in steps]})
-            refresh()
-            self.say('Macro saved. Press %s to play it. Press Save (top) to keep it.' % trig.get())
-        ttk.Button(r3, text='Save macro', style='Accent.TButton', command=save_macro).pack(side='right')
-        ttk.Label(mf, wraplength=560, text='The trigger button no longer does its normal job while it has a macro. '
-                  'Recording captures buttons (not analog triggers or sticks).').pack(anchor='w', padx=6, pady=4)
+        def dbl(e=None):
+            sel = lb.curselection()
+            if sel and P['actions'][sel[0]].get('type') == 'Macro':
+                self.open_macro(P['actions'][sel[0]]['src'], P['actions'][sel[0]]['src'], sel[0])
+        lb.bind('<Double-1>', dbl)
+        ttk.Button(f, text='Open the Macros tab', command=lambda: self.nb.select(self.tabs['Macros'])).pack(anchor='w', padx=8)
         refresh()
 
     def build_light(self):
@@ -887,6 +1064,56 @@ class App(tk.Tk):
             b.pack(side='left', padx=2)
         Slider(f, 'Brightness', lb, 'bright', 0, 100, 1).pack(fill='x', padx=8, pady=6)
         Slider(f, 'Effect Speed', lb, 'speed', 1, 100, 1).pack(fill='x', padx=8)
+
+    def _build_macros(self):
+        t = self.tabs['Macros']
+        top = ttk.Frame(t)
+        top.pack(fill='x', padx=8, pady=8)
+        ttk.Label(top, text='Trigger button').pack(side='left')
+        self.mtrig = tk.StringVar(value='P1')
+        ttk.Combobox(top, textvariable=self.mtrig, values=E.SRC, state='readonly', width=12).pack(side='left', padx=4)
+        ttk.Button(top, text='New macro...', style='Accent.TButton',
+                   command=lambda: self.open_macro(self.mtrig.get(), self.mtrig.get())).pack(side='left', padx=6)
+        ttk.Button(top, text='Edit selected', command=self.edit_macro).pack(side='left')
+        ttk.Button(top, text='Delete selected', command=self.del_macro).pack(side='left', padx=6)
+        ttk.Label(t, text='Macros in the current profile (double-click to edit). Press Save on the Profiles tab '
+                          'to keep them.').pack(anchor='w', padx=8)
+        self.mlist = tk.Listbox(t, height=16, font=('Segoe UI', 10))
+        self.mlist.pack(fill='both', expand=True, padx=8, pady=8)
+        self.mlist.bind('<Double-1>', lambda e: self.edit_macro())
+        self.canv.append(self.mlist)
+        self.refresh_macros()
+
+    def refresh_macros(self):
+        self.midx = []
+        self.mlist.delete(0, 'end')
+        for i, a in enumerate(self.prof['actions']):
+            if a.get('type') == 'Macro':
+                self.midx.append(i)
+                self.mlist.insert('end', '%s    trigger: %s    mode: %s    %d steps' % (
+                    a.get('name', 'macro'), a['src'], MODE_LBL.get(a.get('mode'), a.get('mode')), len(a.get('steps', []))))
+
+    def open_macro(self, src, label, idx=None):
+        if self.macroed is not None:
+            try:
+                self.macroed.close()
+            except tk.TclError:
+                pass
+        self.macroed = MacroEditor(self, src, label, idx)
+
+    def edit_macro(self):
+        sel = self.mlist.curselection()
+        if not sel:
+            self.say('Select a macro in the list first.')
+            return
+        idx = self.midx[sel[0]]
+        self.open_macro(self.prof['actions'][idx]['src'], self.prof['actions'][idx]['src'], idx)
+
+    def del_macro(self):
+        sel = self.mlist.curselection()
+        if sel:
+            self.prof['actions'].pop(self.midx[sel[0]])
+            self.build_profile_panels()
 
     def _build_look(self):
         t = self.tabs['Controller Look']
@@ -1224,6 +1451,8 @@ class App(tk.Tk):
         p0 = next((q for q in pads if q['slot'] == 0), None)
         if self.rec is not None and p0:
             self.rec.append((time.time(), set(p0['pressed'])))
+        if self.macroed is not None and p0:
+            self.macroed.feed(set(p0['pressed']))
         look = self.slot(0).get('look') or (p0['kind'] if p0 else 'series')
         self.ppic.load(look)
         lb = self.prof['lb']
