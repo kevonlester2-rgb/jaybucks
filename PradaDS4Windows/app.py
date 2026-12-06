@@ -1185,6 +1185,16 @@ class App(tk.Tk):
         hidhide.set_cloak(on)
         self.say('HidHide: real controller is now %s.' % ('HIDDEN from games (they see the Prada virtual one)' if on else 'visible to games'))
 
+    def _proc_running(self, exe):
+        if sys.platform != 'win32':
+            return None
+        try:
+            out = subprocess.run(['tasklist', '/FI', 'IMAGENAME eq %s' % exe], capture_output=True, text=True,
+                                 timeout=8, creationflags=0x08000000).stdout
+            return exe.lower() in out.lower()
+        except Exception:
+            return None
+
     def _svc_running(self, name):
         if sys.platform != 'win32':
             return None
@@ -1212,6 +1222,12 @@ class App(tk.Tk):
                                'If they stay 0.00, Windows is not sending them (cable, other mode, or driver problem).'))
         if snap.get('sdl') is False and snap.get('xi') is not None:
             it.append(('warn', 'PlayStation / Switch / generic pad support (SDL) did not start. Xbox-style pads still work through XInput.'))
+        if self._proc_running('steam.exe'):
+            it.append(('info', 'Steam is running. Steam Input can stay ON (fine). For Prada to work with it: hide your REAL controller '
+                               'from Steam with HidHide (do not add steam.exe to the HidHide allow list) and click Start output, so '
+                               'Steam only sees Prada\'s virtual controller. Steam will say "Xbox 360 controller connected" - that is '
+                               'Prada\'s virtual one and is normal. To check Steam receives it: Steam > Settings > Controller > '
+                               'Controller Settings > pick the controller > Test Device Inputs, and move the sticks.'))
         if test is not None:
             if test['works']:
                 it.append(('ok', 'VIRTUAL CONTROLLER TEST PASSED: Windows sees the Prada virtual controller and its buttons, stick and '
