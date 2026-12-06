@@ -724,7 +724,7 @@ class App(tk.Tk):
         self.mlist = None
         self.canv, self.graphs, self.cards, self.sig, self.note, self.rec = [], [], [], None, None, None
         self.logq = queue.Queue()
-        self.cfg = {'theme': 'Green & black', 'poll': 250, 'true_black': False, 'hidapi_xbox': True,
+        self.cfg = {'theme': 'Green & black', 'poll': 250, 'true_black': False, 'hidapi_xbox': True, 'rawmap': {},
                     'flip_ds4_y': False, 'slots': {}, 'auto': []}
         self.profiles = {'default': E.new_profile()}
         self._load()
@@ -733,6 +733,7 @@ class App(tk.Tk):
             self.slot(i)
         self.engine = E.Engine(self.provider, self.log, self.cfg['hidapi_xbox'])
         self.engine.hz = self.cfg['poll']
+        self.engine.rawmap = self.cfg['rawmap']
         self.engine.flip_ds4_y = self.cfg['flip_ds4_y']
         self.engine.start()
         self.style = ttk.Style(self)
@@ -793,7 +794,7 @@ class App(tk.Tk):
     def _build(self):
         self.nb = ttk.Notebook(self)
         self.nb.pack(fill='both', expand=True, padx=6, pady=6)
-        names = ['Controllers', 'Profiles', 'Macros', 'Controller Look', 'Auto Profiles', 'Settings', 'Log']
+        names = ['Controllers', 'Profiles', 'Macros', 'Input Test', 'Controller Look', 'Auto Profiles', 'Settings', 'Log']
         self.tabs = {}
         for n in names:
             f = ttk.Frame(self.nb)
@@ -802,6 +803,7 @@ class App(tk.Tk):
         self._build_controllers()
         self._build_profiles()
         self._build_macros()
+        self._build_test()
         self._build_look()
         self._build_auto()
         self._build_settings()
@@ -1114,6 +1116,100 @@ class App(tk.Tk):
         if sel:
             self.prof['actions'].pop(self.midx[sel[0]])
             self.build_profile_panels()
+
+    def _build_test(self):
+        t = self.tabs['Input Test']
+        self.tinfo = tk.StringVar(value='No controller found.')
+        ttk.Label(t, textvariable=self.tinfo, wraplength=self.sc(1100), justify='left').pack(anchor='w', padx=8, pady=8)
+        bf = ttk.LabelFrame(t, text=' Raw buttons (what Windows reports; lights up when pressed) ')
+        bf.pack(fill='x', padx=8, pady=4)
+        self.rawhost = ttk.Frame(bf)
+        self.rawhost.pack(fill='x', padx=6, pady=6)
+        self.rawlbls, self.rawcache = [], []
+        self.tdata = tk.StringVar()
+        ttk.Label(t, textvariable=self.tdata, justify='left', font=('Consolas', 10)).pack(anchor='w', padx=8, pady=4)
+        lf = ttk.LabelFrame(t, text=' Learn a button (use this when a button, like a GameSir back button, does not show up) ')
+        lf.pack(fill='x', padx=8, pady=8)
+        r = ttk.Frame(lf)
+        r.pack(fill='x', padx=6, pady=6)
+        ttk.Label(r, text='Make the next button I press act as').pack(side='left')
+        self.ltarget = tk.StringVar(value='P1')
+        ttk.Combobox(r, textvariable=self.ltarget, values=['P1', 'P2', 'P3', 'P4', 'Share', 'Touchpad', 'Guide'],
+                     state='readonly', width=10).pack(side='left', padx=6)
+        ttk.Button(r, text='Learn', style='Accent.TButton', command=self.start_learn).pack(side='left')
+        ttk.Button(r, text='Delete selected', command=self.del_learn).pack(side='left', padx=8)
+        self.lstat = ttk.Label(lf, text='')
+        self.lstat.pack(anchor='w', padx=6)
+        self.llist = tk.Listbox(lf, height=4)
+        self.llist.pack(fill='x', padx=6, pady=6)
+        self.canv.append(self.llist)
+        ttk.Button(t, text='Copy diagnostics (send this to me if a button is missing)', command=self.copy_diag).pack(anchor='w', padx=8, pady=6)
+        self.refresh_learned()
+
+    def start_learn(self):
+        self.engine.learn = self.ltarget.get()
+        self.lstat.configure(text='Now press the button on your controller...')
+
+    def refresh_learned(self):
+        self.llist.delete(0, 'end')
+        self.lkeys = []
+        for name, m in self.cfg['rawmap'].items():
+            for tgt, sp in m.items():
+                self.lkeys.append((name, tgt))
+                self.llist.insert('end', '%s:  raw %s -> %s' % (name, ('button %d' % sp['b']) if 'b' in sp else
+                                                                 ('hat %d %s' % (sp['h'][0], tuple(sp['h'][1:]))), tgt))
+
+    def del_learn(self):
+        sel = self.llist.curselection()
+        if sel:
+            name, tgt = self.lkeys[sel[0]]
+            self.cfg['rawmap'][name].pop(tgt, None)
+            self.save()
+            self.refresh_learned()
+
+    def diag_text(self):
+        p = next((q for q in self.engine.snap['pads'] if q['slot'] == 0), None)
+        if not p:
+            return 'No controller found.'
+        d = p['diag']
+        vp = ('%04x:%04x' % (d['vid'], d['pid'])) if d['vid'] is not None else 'unknown'
+        return ('Controller: %s\nDetected as: %s\nVendor:Product = %s\nGUID: %s\nKnown to SDL as a standard controller: %s\n'
+                'Raw buttons: %d  axes: %d  hats: %d\nPressed now: %s\nRaw buttons down: %s' % (
+                    p['name'], KINDS.get(p['kind'], p['kind']), vp, d['guid'], 'yes' if d['mapped'] else 'NO',
+                    len(d['raw']['b']), len(d['raw']['a']), len(d['raw']['h']), ', '.join(sorted(p['pressed'])) or '-',
+                    [i for i, v in enumerate(d['raw']['b']) if v]))
+
+    def copy_diag(self):
+        self.clipboard_clear()
+        self.clipboard_append(self.diag_text())
+        self.say('Diagnostics copied. Paste them into the chat.')
+
+    def update_test(self):
+        if self.engine.learned:
+            name, tgt, spec = self.engine.learned
+            self.engine.learned = None
+            self.cfg['rawmap'].setdefault(name, {})[tgt] = spec
+            self.save()
+            self.refresh_learned()
+            self.lstat.configure(text='Learned! That button now acts as %s.' % tgt)
+        if self.nb.index(self.nb.select()) != 3:
+            return
+        self.tinfo.set(self.diag_text())
+        p = next((q for q in self.engine.snap['pads'] if q['slot'] == 0), None)
+        raw = p['diag']['raw'] if p else {'b': [], 'a': [], 'h': []}
+        if len(self.rawlbls) != len(raw['b']):
+            for w in self.rawlbls:
+                w.destroy()
+            self.rawlbls = [tk.Label(self.rawhost, text=str(i), width=4, relief='groove') for i in range(len(raw['b']))]
+            for i, w in enumerate(self.rawlbls):
+                w.grid(row=i // 16, column=i % 16, padx=2, pady=2)
+            self.rawcache = [None] * len(self.rawlbls)
+        th = self.theme()
+        for i, v in enumerate(raw['b']):
+            if self.rawcache[i] != v:
+                self.rawcache[i] = v
+                self.rawlbls[i].configure(bg=th['ac'] if v else th['pn'], fg=th['at'] if v else th['tx'])
+        self.tdata.set('Axes: %s\nHats: %s' % (raw['a'], raw['h']))
 
     def _build_look(self):
         t = self.tabs['Controller Look']
@@ -1453,6 +1549,7 @@ class App(tk.Tk):
             self.rec.append((time.time(), set(p0['pressed'])))
         if self.macroed is not None and p0:
             self.macroed.feed(set(p0['pressed']))
+        self.update_test()
         look = self.slot(0).get('look') or (p0['kind'] if p0 else 'series')
         self.ppic.load(look)
         lb = self.prof['lb']
