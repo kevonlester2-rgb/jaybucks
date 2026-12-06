@@ -5,12 +5,21 @@ import math
 import os
 import queue
 import time
+import ctypes
 import tkinter as tk
-from tkinter import colorchooser, ttk
+from tkinter import colorchooser, font as tkfont, ttk
 
-from PIL import Image, ImageTk
+from PIL import Image, ImageDraw, ImageFilter, ImageTk
 
 import engine as E
+
+try:                                   # crisp text and widgets on 4K / scaled screens
+    ctypes.windll.shcore.SetProcessDpiAwareness(2)
+except Exception:
+    try:
+        ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
 
 DATA = os.path.join(os.environ.get('APPDATA') or os.path.expanduser('~'), 'PradaDS4Windows')
 os.makedirs(DATA, exist_ok=True)
@@ -28,7 +37,7 @@ PRESETS = {'Default': {}, 'Competitive': dict(dz=8.0, adz=5.0, curve='Enhanced P
            'Precision aim': dict(dz=6.0, sens=.6, curve='Quadratic'), 'Smooth': dict(dz=10.0, curve='Cubic', sens=.9),
            'GameSir G7 SE (Hall effect)': dict(dz=2.0, adz=0.0, curve='Linear')}
 
-STICK = [('dzt', 'Dead Zone Type', 's', ['Radial', 'Axial']), ('dz', 'Dead Zone', 'r', 0, 100, .1),
+STICK = [('om', 'Output Mode', 's', ['Controls', 'Mouse']), ('dzt', 'Dead Zone Type', 's', ['Radial', 'Axial']), ('dz', 'Dead Zone', 'r', 0, 100, .1),
          ('mz', 'Max Zone', 'r', 0, 100, .1), ('adz', 'Anti-dead Zone', 'r', 0, 100, .1),
          ('mo', 'Max Output', 'r', 0, 100, .1), ('vs', 'Vertical Scale', 'r', 0, 200, .1),
          ('sens', 'Sensitivity', 'r', .1, 2, .01), ('curve', 'Output Curve', 's', E.CURVES),
@@ -76,7 +85,27 @@ for _n, _h, _s, _l, _d in [('Pink', 330, 85, 46, 0), ('Red', 0, 78, 40, 0), ('Or
     THEMES['Solid ' + _n] = T(hexc(_h, _s, _l), hexc(_h, _s, _l - 7),
                               hexc(_h, _s, _l - 20) if _d else hexc(_h, _s, min(_l + 16, 70)), _tx, _mu, _tx,
                               hexc(_h, _s, _l))
+def hex2rgb(h):
+    h = h.lstrip('#')
+    return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
+
+
+def mix(a, b, k):
+    x, y = hex2rgb(a), hex2rgb(b)
+    return '#%02x%02x%02x' % tuple(int(x[i] * (1 - k) + y[i] * k) for i in range(3))
+
+
+def map_label(v):
+    if isinstance(v, dict):
+        return v['k'] + (' (toggle)' if v.get('toggle') else '') + (' [scan code]' if v.get('scan') else '')
+    return str(v)
+
+
 THEMES['Solid Black'] = T('#050505', '#111111', '#2c2c2c', '#f2f2f2', '#8a8a8a', '#ffffff', '#000000')
+
+for _n, _t in THEMES.items():             # not-too-black: soft charcoal instead of pure black
+    if _n.endswith('& black'):
+        _t['bg'], _t['pn'], _t['ln'] = '#15181c', '#1e2227', mix(_t['ln'], '#4b525c', .55)
 
 
 def lb_color(lb, t):
@@ -94,37 +123,59 @@ def lb_color(lb, t):
 
 # ------------------------------------------------------------------ widgets
 class Pic(tk.Canvas):
-    """Controller photo with hover / press highlighting."""
+    """Controller photo with soft glowing hover / press highlights (like the web version)."""
 
     def __init__(self, master, app, width=420, on_click=None):
-        super().__init__(master, width=width, height=10, highlightthickness=0, bg='#000000')
+        super().__init__(master, width=width, height=10, highlightthickness=0, bg=app.theme()['pn'])
         self.app, self.W, self.on_click = app, width, on_click
-        self.kind, self.hot, self.hover, self.sel, self.cache = None, [], None, None, None
+        self.kind, self.hot, self.hover, self.cache, self.gl = None, [], None, None, {}
         self.pressed, self.sticks, self.lbcol = set(), (0, 0, 0, 0), None
+        app.pics.append(self)
         self.bind('<Motion>', self._motion)
         self.bind('<Leave>', lambda e: self._set_hover(None))
         self.bind('<Button-1>', self._click)
 
-    def load(self, kind):
-        if kind == self.kind:
+    def load(self, kind, force=False):
+        if kind == self.kind and not force:
             return
-        self.kind, self.hot, self.cache = kind, [], None
+        th = self.app.theme()
+        self.kind, self.hot, self.cache, self.hover = kind, [], None, None
+        self.configure(bg=th['pn'])
         self.delete('all')
         path = E.res('assets/%s.jpg' % kind)
         if not os.path.exists(path):
             self.configure(height=int(self.W * .6))
             self.create_text(self.W // 2, int(self.W * .3), text='%s\n(no photo yet)' % KINDS.get(kind, kind),
-                             fill='#888888', justify='center', font=('Segoe UI', 12))
+                             fill=th['mu'], justify='center', font=('Segoe UI', 12))
             return
-        im = Image.open(path)
+        im = Image.open(path).convert('RGB')
+        lut = []
+        for c in hex2rgb(th['pn']):                      # lift the photo's black to the window colour
+            lut += [int(c + v * (255 - c) / 255.0) for v in range(256)]
+        im = im.point(lut)
         self.H = int(self.W * im.height / im.width)
         self.configure(height=self.H)
         self.photo = ImageTk.PhotoImage(im.resize((self.W, self.H), Image.LANCZOS))
         self.create_image(0, 0, image=self.photo, anchor='nw')
         for i, name, x, y, d, *r in HOT['HS'][kind]:
-            w = d / 100.0 * self.W
-            h = w * (r[0] if r else 1)
+            w = max(d / 100.0 * self.W, self.app.sc(16))
+            h = max(w * (r[0] if r else 1), self.app.sc(14))
             self.hot.append((i, name, x / 100.0 * self.W, y / 100.0 * self.H, w, h, E.src_of(kind, i)))
+
+    def _glow(self, w, h, col, level):
+        key = (int(w), int(h), col, level)
+        if key not in self.gl:
+            pad = int(max(w, h) * .6) + 8
+            W, H = int(w) + 2 * pad, int(h) + 2 * pad
+            rgb = hex2rgb(col)
+            layer = Image.new('RGBA', (W, H), rgb + (0,))
+            ImageDraw.Draw(layer).ellipse([pad, pad, pad + w, pad + h], fill=rgb + ((235 if level > 1 else 150),))
+            glow = layer.filter(ImageFilter.GaussianBlur(pad * .38))
+            ring = Image.new('RGBA', (W, H), rgb + (0,))
+            ImageDraw.Draw(ring).ellipse([pad, pad, pad + w, pad + h], fill=rgb + ((185 if level > 1 else 75),),
+                                         outline=rgb + (255,), width=max(2, int(2 * self.app.ui)))
+            self.gl[key] = ImageTk.PhotoImage(Image.alpha_composite(glow, ring))
+        return self.gl[key]
 
     def _find(self, x, y):
         best = None
@@ -136,7 +187,9 @@ class Pic(tk.Canvas):
         return best
 
     def _motion(self, e):
-        self._set_hover(self._find(e.x, e.y))
+        hp = self._find(e.x, e.y)
+        if hp is not self.hover:
+            self._set_hover(hp)
 
     def _set_hover(self, hp):
         self.hover = hp
@@ -146,9 +199,7 @@ class Pic(tk.Canvas):
     def _click(self, e):
         hp = self._find(e.x, e.y)
         if hp and self.on_click:
-            self.sel = hp[0]
             self.on_click(hp[6], hp[1])
-            self.draw()
 
     def update_state(self, pressed, sticks, lbcol):
         key = (frozenset(pressed), tuple(round(s * 12) for s in sticks), lbcol)
@@ -161,19 +212,17 @@ class Pic(tk.Canvas):
         self.delete('hl')
         if not self.hot:
             return
-        acc = self.app.theme()['ac']
+        th = self.app.theme()
+        acc = th['ac']
         for i, name, cx, cy, w, h, src in self.hot:
-            bx = (cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2)
             if src and src in self.pressed:
-                try:
-                    self.create_oval(*bx, fill=acc, stipple='gray50', outline=acc, width=2, tags='hl')
-                except tk.TclError:
-                    self.create_oval(*bx, outline=acc, width=3, tags='hl')
+                self.create_image(cx, cy, image=self._glow(w, h, acc, 2), tags='hl')
             if i in (10, 11):
                 s = self.sticks
                 ox, oy = (s[0], s[1]) if i == 10 else (s[2], s[3])
-                self.create_oval(cx + ox * w * .3 - 3, cy + oy * h * .3 - 3, cx + ox * w * .3 + 3,
-                                 cy + oy * h * .3 + 3, fill=acc, outline='', tags='hl')
+                r = self.app.sc(4)
+                self.create_oval(cx + ox * w * .3 - r, cy + oy * h * .3 - r, cx + ox * w * .3 + r,
+                                 cy + oy * h * .3 + r, fill=acc, outline='', tags='hl')
         for ov in HOT['LBO'].get(self.kind, []):
             x, y, w, *hh = ov
             ow = w / 100.0 * self.W
@@ -184,8 +233,10 @@ class Pic(tk.Canvas):
                                  outline=self.lbcol, width=3, tags='hl')
         if self.hover:
             i, name, cx, cy, w, h, src = self.hover
-            self.create_oval(cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2, outline=acc, width=3, tags='hl')
-            self.create_text(self.W // 2, 12, text=name, fill=acc, font=('Segoe UI', 11, 'bold'), tags='hl')
+            self.create_image(cx, cy, image=self._glow(w, h, acc, 1), tags='hl')
+            f = ('Segoe UI', 12, 'bold')
+            self.create_text(self.W // 2 + 1, self.app.sc(16) + 1, text=name, fill='#000000', font=f, tags='hl')
+            self.create_text(self.W // 2, self.app.sc(16), text=name, fill=acc, font=f, tags='hl')
 
 
 class Slider(ttk.Frame):
@@ -240,14 +291,189 @@ class Scroll(ttk.Frame):
 
 
 # ------------------------------------------------------------------ app
+KEYROWS = [['Esc'] + ['F%d' % i for i in range(1, 13)],
+           ['`'] + list('1234567890-=') + ['BkSpace'],
+           ['Tab'] + list('QWERTYUIOP[]\\'),
+           ['Caps'] + list("ASDFGHJKL;'") + ['Enter'],
+           ['LShift'] + list('ZXCVBNM,./') + ['RShift'],
+           ['LCtrl', 'LWin', 'LAlt', 'Space', 'RAlt', 'RWin', 'RCtrl']]
+KEYW = {'BkSpace': 8, 'Tab': 5, 'Caps': 6, 'Enter': 7, 'LShift': 9, 'RShift': 9, 'Space': 22, 'LCtrl': 6, 'RCtrl': 6,
+        'LWin': 5, 'RWin': 5, 'LAlt': 5, 'RAlt': 5, 'Esc': 4}
+DISP = {'Mouse Left': 'L Click', 'Mouse Middle': 'M Click', 'Mouse Right': 'R Click', 'Mouse X1': 'X1',
+        'Mouse X2': 'X2', 'Wheel Up': 'Wheel Up', 'Wheel Down': 'Wheel Dn', 'Mouse Move Up': 'Move Up',
+        'Mouse Move Down': 'Move Dn', 'Mouse Move Left': 'Move L', 'Mouse Move Right': 'Move R',
+        'Play/Pause': 'Play', 'Vol+': 'Vol +', 'Vol-': 'Vol -', 'NumLock': 'Num', 'NumEnter': 'Enter',
+        'Num+': '+', 'Num-': '-', 'Num*': '*', 'Num/': '/', 'Num.': '.', 'Prev': 'Prev', 'Next': 'Next'}
+
+
+class ActionDialog(tk.Toplevel):
+    """DS4Windows-style 'Select action for ...' window."""
+
+    def __init__(self, app, src, label):
+        super().__init__(app)
+        self.app, self.src, self.label = app, src, label
+        sc = app.sc
+        self.title('Select action for %s' % label)
+        self.configure(bg=app.theme()['bg'])
+        self.geometry('%dx%d' % (min(sc(1400), self.winfo_screenwidth() - 40), min(sc(940), self.winfo_screenheight() - 80)))
+        self.transient(app)
+        self.layer, self.scan, self.tog = tk.StringVar(value='Regular'), tk.IntVar(), tk.IntVar()
+        self.rum = {'heavy': 0.0, 'light': 0.0}
+        self.protocol('WM_DELETE_WINDOW', self.close)
+        main = ttk.Frame(self)
+        main.pack(fill='both', expand=True, padx=sc(12), pady=sc(8))
+        self.curlbl = ttk.Label(main, font=('Segoe UI', 12, 'bold'))
+        self.curlbl.pack(anchor='w', pady=(0, sc(6)))
+        top = ttk.Frame(main)
+        top.pack(fill='x')
+        kb = ttk.LabelFrame(top, text=' KB & Rel Mouse ')
+        kb.pack(side='left', fill='y')
+        for row in KEYROWS:
+            r = ttk.Frame(kb)
+            r.pack(anchor='w', padx=4, pady=1)
+            for k in row:
+                self.kbtn(r, k).pack(side='left', padx=1)
+        side = ttk.LabelFrame(top, text=' Keyboard & Mouse ')
+        side.pack(side='left', padx=sc(8), fill='y')
+        self._side(side)
+        ex = ttk.LabelFrame(top, text=' Extra ')
+        ex.pack(side='left', fill='y')
+        self._extra(ex)
+        bot = ttk.Frame(main)
+        bot.pack(fill='both', expand=True, pady=sc(10))
+        left = ttk.Frame(bot)
+        left.pack(side='left', fill='y', padx=(0, sc(14)))
+        ttk.Radiobutton(left, text='Regular', value='Regular', variable=self.layer, command=self.update_cur).pack(anchor='w')
+        ttk.Radiobutton(left, text='Shift Modifier', value='Shift', variable=self.layer, command=self.update_cur).pack(anchor='w')
+        ttk.Button(left, text='Default', style='Accent.TButton', command=lambda: self.assign('Default')).pack(fill='x', pady=(sc(14), 4))
+        ttk.Button(left, text='Unbound', command=lambda: self.assign('Unbound')).pack(fill='x', pady=4)
+        ttk.Button(left, text='Use this button as Shift', command=self.make_shift).pack(fill='x', pady=4)
+        ttk.Button(left, text='Close', command=self.close).pack(fill='x', pady=(sc(14), 0))
+        mid = ttk.Frame(bot)
+        mid.pack(side='left')
+        ttk.Label(mid, text='Or click a controller button here to make %s act as it:' % label).pack(anchor='w')
+        self.pic = Pic(mid, app, sc(580), on_click=self.pick)
+        self.pic.pack(pady=sc(6))
+        self.pic.load(app.look_kind())
+        self.update_cur()
+
+    def kbtn(self, parent, key):
+        if key == '':
+            return ttk.Label(parent, width=4)
+        return ttk.Button(parent, text=DISP.get(key, key), width=KEYW.get(key, 4), style='Key.TButton',
+                          command=lambda k=key: self.key(k))
+
+    def _side(self, f):
+        g = ttk.Frame(f)
+        g.grid(row=0, column=0, padx=6, pady=4, sticky='n')
+        for r, row in enumerate([['Prt', 'Scl', 'Brk'], ['Ins', 'Home', 'PgUp'], ['Del', 'End', 'PgDn'],
+                                 ['', 'Up', ''], ['Left', 'Down', 'Right']]):
+            for c, k in enumerate(row):
+                if k:
+                    self.kbtn(g, k).grid(row=r, column=c, padx=1, pady=1)
+        n = ttk.Frame(f)
+        n.grid(row=0, column=1, padx=6, pady=4, sticky='n')
+        for r, row in enumerate([['NumLock', 'Num/', 'Num*', 'Num-'], ['Num7', 'Num8', 'Num9', 'Num+'],
+                                 ['Num4', 'Num5', 'Num6', ''], ['Num1', 'Num2', 'Num3', 'NumEnter'],
+                                 ['Num0', '', 'Num.', '']]):
+            for c, k in enumerate(row):
+                if k:
+                    self.kbtn(n, k).grid(row=r, column=c, padx=1, pady=1)
+        m = ttk.Frame(f)
+        m.grid(row=1, column=0, columnspan=2, pady=4)
+        for k in ('Prev', 'Play/Pause', 'Stop', 'Next', 'Vol-', 'Vol+', 'Mute'):
+            self.kbtn(m, k).pack(side='left', padx=1)
+        ms = ttk.Frame(f)
+        ms.grid(row=2, column=0, columnspan=2, pady=2)
+        for k in ('Mouse Left', 'Mouse Middle', 'Mouse Right', 'Mouse X1', 'Mouse X2', 'Wheel Up', 'Wheel Down'):
+            self.kbtn(ms, k).pack(side='left', padx=1)
+        mv = ttk.Frame(f)
+        mv.grid(row=3, column=0, columnspan=2, pady=2)
+        for k in ('Mouse Move Up', 'Mouse Move Down', 'Mouse Move Left', 'Mouse Move Right'):
+            self.kbtn(mv, k).pack(side='left', padx=1)
+
+    def _extra(self, f):
+        ttk.Checkbutton(f, text='Toggle (press once = on, again = off)', variable=self.tog).pack(anchor='w', padx=8, pady=(8, 2))
+        ttk.Checkbutton(f, text='Scan Code (for games that ignore normal keys)', variable=self.scan).pack(anchor='w', padx=8, pady=2)
+        ttk.Label(f, text='Rumble test', font=('Segoe UI', 10, 'bold')).pack(anchor='w', padx=8, pady=(12, 0))
+        Slider(f, 'Heavy', self.rum, 'heavy', 0, 100, 1).pack(fill='x', padx=8, pady=2)
+        Slider(f, 'Light', self.rum, 'light', 0, 100, 1).pack(fill='x', padx=8, pady=2)
+        ttk.Button(f, text='Test rumble', command=lambda: self.app.engine.test_rumble(
+            0, self.rum['heavy'] / 100.0, self.rum['light'] / 100.0)).pack(anchor='w', padx=8, pady=4)
+        self.recb = ttk.Button(f, text='Record A Macro', command=self.rec_toggle)
+        self.recb.pack(fill='x', padx=8, pady=(12, 8))
+
+    # ---- actions
+    def target_map(self):
+        if self.layer.get() == 'Regular':
+            return self.app.prof['map']
+        return self.app.prof.setdefault('smap', {})
+
+    def update_cur(self):
+        v = self.target_map().get(self.src, 'Default')
+        self.curlbl.configure(text='%s layer:  %s  ->  %s' % (self.layer.get(), self.label, map_label(v)))
+
+    def assign(self, val):
+        m = self.target_map()
+        if val == 'Default':
+            m.pop(self.src, None)
+        else:
+            m[self.src] = val
+        self.app.fill_tree()
+        self.update_cur()
+
+    def key(self, name):
+        self.assign({'k': name, 'scan': int(self.scan.get()), 'toggle': int(self.tog.get())})
+
+    def pick(self, src, name):
+        if src in E.OUT_NAMES:
+            self.assign(src)
+
+    def make_shift(self):
+        self.app.prof['map'][self.src] = 'Shift'
+        self.app.fill_tree()
+        self.update_cur()
+
+    def rec_toggle(self):
+        if self.app.rec is None:
+            self.app.rec = []
+            self.recb.configure(text='Stop recording')
+            self.app.say('Recording... press buttons on your controller, then click Stop recording.')
+        else:
+            steps = E.rec_to_steps(self.app.rec)
+            self.app.rec = None
+            self.recb.configure(text='Record A Macro')
+            if steps:
+                self.app.prof['actions'].append({'type': 'Macro', 'name': 'macro ' + self.src, 'src': self.src,
+                                                 'mode': 'Once', 'steps': steps})
+                self.app.build_profile_panels()
+                self.app.say('Macro saved on %s (%d steps). Edit it in Special Actions.' % (self.src, len(steps)))
+
+    def close(self):
+        self.app.rec = None
+        self.app.dlg = None
+        self.destroy()
+
+
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title('Prada DS4Windows')
-        self.geometry('1240x800')
-        self.canv, self.graphs, self.cards, self.sig, self.note = [], [], [], None, None
+        try:
+            self.ui = max(1.0, self.winfo_fpixels('1i') / 96.0)
+        except Exception:
+            self.ui = 1.0
+        for nm in ('TkDefaultFont', 'TkTextFont', 'TkMenuFont', 'TkHeadingFont', 'TkFixedFont'):
+            try:
+                tkfont.nametofont(nm).configure(family='Segoe UI' if nm != 'TkFixedFont' else 'Consolas', size=10)
+            except tk.TclError:
+                pass
+        self.geometry('%dx%d' % (min(self.sc(1400), self.winfo_screenwidth() - 60),
+                                 min(self.sc(880), self.winfo_screenheight() - 90)))
+        self.pics, self.dlg, self._tsig = [], None, None
+        self.canv, self.graphs, self.cards, self.sig, self.note, self.rec = [], [], [], None, None, None
         self.logq = queue.Queue()
-        self.cfg = {'theme': 'Green & black', 'poll': 250, 'pure_black': True, 'hidapi_xbox': True,
+        self.cfg = {'theme': 'Green & black', 'poll': 250, 'true_black': False, 'hidapi_xbox': True,
                     'flip_ds4_y': False, 'slots': {}, 'auto': []}
         self.profiles = {'default': E.new_profile()}
         self._load()
@@ -288,12 +514,15 @@ class App(tk.Tk):
     def say(self, text):
         self.note = (text, time.time() + 5)
 
+    def sc(self, v):
+        return int(v * self.ui)
+
     def log(self, msg):
         self.logq.put('%s  %s' % (time.strftime('%H:%M:%S'), msg))
 
     def theme(self):
         t = dict(THEMES.get(self.cfg['theme'], THEMES['Green & black']))
-        if self.cfg['pure_black'] and not self.cfg['theme'].startswith(('Solid', 'NVIDIA', 'Damascus', 'Gold', 'Forest')):
+        if self.cfg['true_black'] and not self.cfg['theme'].startswith(('Solid', 'NVIDIA', 'Damascus', 'Gold', 'Forest')):
             t['bg'] = t['pn'] = '#000000'
         return t
 
@@ -349,7 +578,7 @@ class App(tk.Tk):
             f = ttk.LabelFrame(self.cardhost, text=(' Controller %d: %s ' % (slot + 1, KINDS.get(kind, kind))) if p
                                else ' No controller found ')
             f.grid(row=n // 2, column=n % 2, padx=6, pady=6, sticky='n')
-            pic = Pic(f, self, 430)
+            pic = Pic(f, self, self.sc(430))
             self.canv.append(pic)
             pic.load(kind)
             pic.pack(padx=6, pady=6)
@@ -412,22 +641,25 @@ class App(tk.Tk):
         body.pack(fill='both', expand=True, padx=8)
         left = ttk.Frame(body)
         left.pack(side='left', fill='y')
-        self.ppic = Pic(left, self, 460, on_click=self.pic_click)
+        self.ppic = Pic(left, self, self.sc(520), on_click=self.pic_click)
         self.canv.append(self.ppic)
         self.ppic.load('series')
         self.ppic.pack()
         ttk.Label(left, text='Click a button on the photo (or a row) to remap it.').pack(anchor='w', pady=4)
-        self.tree = ttk.Treeview(left, columns=('src', 'dst'), show='headings', height=12)
+        self.tree = ttk.Treeview(left, columns=('src', 'dst', 'sh'), show='headings', height=12)
         self.tree.heading('src', text='Button')
         self.tree.heading('dst', text='Sends')
-        self.tree.column('src', width=120)
-        self.tree.column('dst', width=160)
+        self.tree.heading('sh', text='Shift layer')
+        self.tree.column('src', width=self.sc(100))
+        self.tree.column('dst', width=self.sc(150))
+        self.tree.column('sh', width=self.sc(110))
+        self.tree.bind('<Double-1>', lambda e: self.open_dialog())
         self.tree.pack(fill='x')
         self.tree.bind('<<TreeviewSelect>>', self.tree_select)
         rb = ttk.Frame(left)
         rb.pack(fill='x', pady=4)
         self.tv = tk.StringVar(value='Default')
-        self.tcombo = ttk.Combobox(rb, textvariable=self.tv, values=E.TARGETS, state='readonly', width=16)
+        self.tcombo = ttk.Combobox(rb, textvariable=self.tv, values=E.TARGETS + ['Shift'], state='readonly', width=16)
         self.tcombo.pack(side='left')
         self.tcombo.bind('<<ComboboxSelected>>', self.set_map)
         right = ttk.Notebook(body)
@@ -452,7 +684,7 @@ class App(tk.Tk):
                                       ('L2 (left trigger)', 'l2', TRIG, 1), ('R2 (right trigger)', 'r2', TRIG, 1)):
             lf = ttk.LabelFrame(self.axis.inner, text=' %s ' % title)
             lf.pack(fill='x', padx=6, pady=6)
-            cv = tk.Canvas(lf, width=360, height=110, highlightthickness=1)
+            cv = tk.Canvas(lf, width=self.sc(380), height=self.sc(120), highlightthickness=1)
             cv.pack(pady=4)
             self.canv.append(cv)
             self.graphs.append((cv, key))
@@ -462,6 +694,7 @@ class App(tk.Tk):
         f = self.pn['Other']
         ttk.Label(f, text='Rumble from games is passed to your real controller.').pack(anchor='w', padx=8, pady=6)
         Slider(f, 'Rumble Strength', self.prof['ot'], 'rumble', 0, 100, .1).pack(fill='x', padx=8, pady=4)
+        Slider(f, 'Mouse Speed (px/sec)', self.prof['ot'], 'mouse', 100, 6000, 10).pack(fill='x', padx=8, pady=4)
         ttk.Label(f, text='Gyro, touchpad and real lightbar LEDs are not in this version.').pack(anchor='w', padx=8, pady=6)
         self.fill_tree()
         self.apply_theme()
@@ -486,40 +719,136 @@ class App(tk.Tk):
 
     def build_actions(self):
         f = self.pn['Special Actions']
-        ttk.Label(f, text='Turbo: while you hold a button, it presses and releases automatically.',
-                  wraplength=520).pack(anchor='w', padx=8, pady=6)
-        r = ttk.Frame(f)
-        r.pack(fill='x', padx=8)
-        sv, tv, hv = tk.StringVar(value='A'), tk.StringVar(value='A'), tk.StringVar(value='10')
-        ttk.Label(r, text='Hold').pack(side='left')
-        ttk.Combobox(r, textvariable=sv, values=E.OUT_NAMES, state='readonly', width=10).pack(side='left', padx=3)
-        ttk.Label(r, text='press').pack(side='left')
-        ttk.Combobox(r, textvariable=tv, values=E.OUT_NAMES, state='readonly', width=10).pack(side='left', padx=3)
-        ttk.Label(r, text='times/sec').pack(side='left')
-        ttk.Spinbox(r, from_=1, to=30, width=4, textvariable=hv).pack(side='left', padx=3)
-        lb = tk.Listbox(f, height=8)
+        P = self.prof
+        ttk.Label(f, text='Your actions (Turbo and Macros):').pack(anchor='w', padx=8, pady=(6, 0))
+        lb = tk.Listbox(f, height=5)
+        lb.pack(fill='x', padx=8, pady=4)
         self.canv.append(lb)
+
+        def desc(a):
+            if a.get('type') == 'Turbo':
+                return 'Turbo: hold %s -> %s @ %s/s' % (a['src'], a['target'], a['hz'])
+            return 'Macro "%s": press %s -> %s, %d steps' % (a.get('name', ''), a['src'], a.get('mode'), len(a.get('steps', [])))
 
         def refresh():
             lb.delete(0, 'end')
-            for a in self.prof['actions']:
-                lb.insert('end', 'Turbo: hold %s -> %s @ %s/s' % (a['src'], a['target'], a['hz']))
+            for a in P['actions']:
+                lb.insert('end', desc(a))
 
-        def add():
+        def rem():
+            for i in reversed(lb.curselection()):
+                P['actions'].pop(i)
+            refresh()
+        ttk.Button(f, text='Remove selected action', command=rem).pack(anchor='w', padx=8)
+
+        # --- turbo
+        lf = ttk.LabelFrame(f, text=' Turbo (rapid fire) ')
+        lf.pack(fill='x', padx=8, pady=6)
+        r = ttk.Frame(lf)
+        r.pack(fill='x', padx=6, pady=4)
+        sv, tv, hv = tk.StringVar(value='A'), tk.StringVar(value='A'), tk.StringVar(value='10')
+        ttk.Label(r, text='Hold').pack(side='left')
+        ttk.Combobox(r, textvariable=sv, values=E.SRC, state='readonly', width=9).pack(side='left', padx=3)
+        ttk.Label(r, text='press').pack(side='left')
+        ttk.Combobox(r, textvariable=tv, values=E.OUT_NAMES, state='readonly', width=9).pack(side='left', padx=3)
+        ttk.Label(r, text='times/sec').pack(side='left')
+        ttk.Spinbox(r, from_=1, to=30, width=4, textvariable=hv).pack(side='left', padx=3)
+
+        def add_turbo():
             try:
                 hz = max(1.0, min(30.0, float(hv.get())))
             except ValueError:
                 hz = 10.0
-            self.prof['actions'].append({'type': 'Turbo', 'src': sv.get(), 'target': tv.get(), 'hz': hz})
+            P['actions'].append({'type': 'Turbo', 'src': sv.get(), 'target': tv.get(), 'hz': hz})
             refresh()
+        ttk.Button(r, text='Add turbo', command=add_turbo).pack(side='left', padx=6)
 
-        def rem():
-            for i in reversed(lb.curselection()):
-                self.prof['actions'].pop(i)
+        # --- macro
+        mf = ttk.LabelFrame(f, text=' Macro ')
+        mf.pack(fill='x', padx=8, pady=6)
+        steps = []
+        r1 = ttk.Frame(mf)
+        r1.pack(fill='x', padx=6, pady=4)
+        nm, trig, mode = tk.StringVar(value='my macro'), tk.StringVar(value='P1'), tk.StringVar(value='Once')
+        ttk.Label(r1, text='Name').pack(side='left')
+        ttk.Entry(r1, textvariable=nm, width=14).pack(side='left', padx=3)
+        ttk.Label(r1, text='Trigger button').pack(side='left', padx=(8, 0))
+        ttk.Combobox(r1, textvariable=trig, values=E.SRC, state='readonly', width=9).pack(side='left', padx=3)
+        ttk.Label(r1, text='Mode').pack(side='left', padx=(8, 0))
+        ttk.Combobox(r1, textvariable=mode, values=['Once', 'Repeat while held', 'Toggle repeat'], state='readonly',
+                     width=16).pack(side='left', padx=3)
+        sl = tk.Listbox(mf, height=7)
+        sl.pack(fill='x', padx=6, pady=4)
+        self.canv.append(sl)
+
+        def srefresh():
+            sl.delete(0, 'end')
+            for s in steps:
+                sl.insert('end', ('Press ' + '+'.join(s['btns']) if s['op'] == 'press' else 'Wait') + '  for %d ms' % s['ms'])
+        r2 = ttk.Frame(mf)
+        r2.pack(fill='x', padx=6)
+        op, bt, ms = tk.StringVar(value='Press'), tk.StringVar(value='A'), tk.StringVar(value='50')
+        ttk.Combobox(r2, textvariable=op, values=['Press', 'Wait'], state='readonly', width=6).pack(side='left')
+        ttk.Combobox(r2, textvariable=bt, values=E.OUT_NAMES, width=14).pack(side='left', padx=3)
+        ttk.Label(r2, text='(type A+B to press two together)').pack(side='left')
+        ttk.Spinbox(r2, from_=5, to=60000, increment=10, width=7, textvariable=ms).pack(side='left', padx=3)
+        ttk.Label(r2, text='ms').pack(side='left')
+
+        def add_step():
+            try:
+                d = max(5, int(float(ms.get())))
+            except ValueError:
+                d = 50
+            if op.get() == 'Wait':
+                steps.append({'op': 'wait', 'btns': [], 'ms': d})
+            else:
+                names = [x.strip() for x in bt.get().split('+') if x.strip()]
+                if not names or any(n not in E.OUT_NAMES for n in names):
+                    self.say('Unknown button. Use names like A, B, LB, D-pad Up. Join with +')
+                    return
+                steps.append({'op': 'press', 'btns': names, 'ms': d})
+            srefresh()
+        ttk.Button(r2, text='Add step', command=add_step).pack(side='left', padx=6)
+        r3 = ttk.Frame(mf)
+        r3.pack(fill='x', padx=6, pady=4)
+
+        def del_step():
+            for i in reversed(sl.curselection()):
+                steps.pop(i)
+            srefresh()
+
+        def clear():
+            steps.clear()
+            srefresh()
+        rec_btn = ttk.Button(r3, text='Record from controller')
+
+        def toggle_rec():
+            if self.rec is None:
+                self.rec = []
+                rec_btn.configure(text='Stop recording')
+                self.say('Recording... press the buttons you want, then click Stop recording.')
+            else:
+                steps[:] = E.rec_to_steps(self.rec)
+                self.rec = None
+                rec_btn.configure(text='Record from controller')
+                srefresh()
+                self.say('Recorded %d steps. Change them if you like, then Save macro.' % len(steps))
+        rec_btn.configure(command=toggle_rec)
+        rec_btn.pack(side='left')
+        ttk.Button(r3, text='Remove step', command=del_step).pack(side='left', padx=4)
+        ttk.Button(r3, text='Clear', command=clear).pack(side='left')
+
+        def save_macro():
+            if not steps:
+                self.say('Add or record some steps first.')
+                return
+            P['actions'].append({'type': 'Macro', 'name': nm.get().strip() or 'macro', 'src': trig.get(),
+                                 'mode': mode.get(), 'steps': [dict(s) for s in steps]})
             refresh()
-        ttk.Button(r, text='Add', command=add).pack(side='left', padx=6)
-        lb.pack(fill='x', padx=8, pady=8)
-        ttk.Button(f, text='Remove selected', command=rem).pack(anchor='w', padx=8)
+            self.say('Macro saved. Press %s to play it. Press Save (top) to keep it.' % trig.get())
+        ttk.Button(r3, text='Save macro', style='Accent.TButton', command=save_macro).pack(side='right')
+        ttk.Label(mf, wraplength=560, text='The trigger button no longer does its normal job while it has a macro. '
+                  'Recording captures buttons (not analog triggers or sticks).').pack(anchor='w', padx=6, pady=4)
         refresh()
 
     def build_light(self):
@@ -574,7 +903,7 @@ class App(tk.Tk):
         for n, (k, name) in enumerate(KINDS.items()):
             f = ttk.Frame(grid)
             f.grid(row=n // 5, column=n % 5, padx=4, pady=4)
-            c = Pic(f, self, 220)
+            c = Pic(f, self, self.sc(210))
             c.load(k)
             c.bind('<Button-1>', lambda e, k=k: self.set_look(k))
             c.bind('<Motion>', lambda e: None)
@@ -660,7 +989,7 @@ class App(tk.Tk):
         c.pack(side='left')
         c.bind('<<ComboboxSelected>>', lambda e: (self.cfg.__setitem__('poll', int(pv.get())),
                                                   setattr(self.engine, 'hz', int(pv.get())), self.save()))
-        for key, text in (('pure_black', 'Pure black background (two-tone themes)'),
+        for key, text in (('true_black', 'True black background (two-tone themes; default is a softer charcoal)'),
                           ('flip_ds4_y', 'DualShock 4 output: flip stick up/down (only if sticks are inverted in a game)')):
             v = tk.IntVar(value=int(self.cfg[key]))
 
@@ -763,58 +1092,106 @@ class App(tk.Tk):
     # ---- remap table
     def fill_tree(self):
         self.tree.delete(*self.tree.get_children())
+        sm = self.prof.get('smap', {})
         for s in E.SRC:
-            self.tree.insert('', 'end', iid=s, values=(s, self.prof['map'].get(s, 'Default')))
+            self.tree.insert('', 'end', iid=s, values=(s, map_label(self.prof['map'].get(s, 'Default')),
+                                                       map_label(sm[s]) if s in sm else ''))
 
     def tree_select(self, e):
         sel = self.tree.selection()
         if sel:
-            self.tv.set(self.prof['map'].get(sel[0], 'Default'))
+            self.tv.set(map_label(self.prof['map'].get(sel[0], 'Default')))
 
     def set_map(self, e=None):
         sel = self.tree.selection()
         if sel:
             self.prof['map'][sel[0]] = self.tv.get()
-            self.tree.item(sel[0], values=(sel[0], self.tv.get()))
+            self.fill_tree()
+            self.tree.selection_set(sel[0])
+
+    def look_kind(self):
+        p0 = next((q for q in self.engine.snap['pads'] if q['slot'] == 0), None)
+        return self.slot(0).get('look') or (p0['kind'] if p0 else 'series')
+
+    def open_dialog(self, src=None, name=None):
+        if src is None:
+            sel = self.tree.selection()
+            if not sel:
+                return
+            src = sel[0]
+        if self.dlg is not None:
+            try:
+                self.dlg.destroy()
+            except tk.TclError:
+                pass
+        self.dlg = ActionDialog(self, src, name or src)
 
     def pic_click(self, src, name):
         if src and self.tree.exists(src):
             self.tree.selection_set(src)
             self.tree.see(src)
+            self.open_dialog(src, name)
 
     # ---- theme
     def apply_theme(self):
-        t, s = self.theme(), self.style
+        t, s, sc = self.theme(), self.style, self.sc
         self.configure(bg=t['bg'])
         s.configure('.', background=t['bg'], foreground=t['tx'], fieldbackground=t['pn'], bordercolor=t['ln'],
-                    lightcolor=t['ln'], darkcolor=t['ln'], troughcolor=t['pn'], font=('Segoe UI', 9))
+                    lightcolor=t['ln'], darkcolor=t['ln'], troughcolor=t['ln'], insertcolor=t['tx'],
+                    font=('Segoe UI', 10))
         s.configure('TLabelframe', background=t['bg'], bordercolor=t['ln'])
-        s.configure('TLabelframe.Label', background=t['bg'], foreground=t['ac'])
-        s.configure('TNotebook', background=t['bg'])
-        s.configure('TNotebook.Tab', background=t['pn'], foreground=t['mu'], padding=(12, 5))
+        s.configure('TLabelframe.Label', background=t['bg'], foreground=t['ac'], font=('Segoe UI', 10, 'bold'))
+        s.configure('TNotebook', background=t['bg'], bordercolor=t['ln'])
+        s.configure('TNotebook.Tab', background=t['pn'], foreground=t['mu'], padding=(sc(16), sc(7)))
         s.map('TNotebook.Tab', background=[('selected', t['ac'])], foreground=[('selected', t['at'])])
-        s.configure('TButton', background=t['pn'], foreground=t['tx'], padding=(8, 3))
-        s.map('TButton', background=[('active', t['ln'])])
-        s.configure('Accent.TButton', background=t['ac'], foreground=t['at'])
-        s.map('Accent.TButton', background=[('active', t['ac'])])
-        s.configure('TCheckbutton', background=t['bg'], foreground=t['tx'])
-        s.map('TCheckbutton', background=[('active', t['bg'])])
-        s.configure('Treeview', background=t['pn'], fieldbackground=t['pn'], foreground=t['tx'])
+        s.configure('TButton', background=t['pn'], foreground=t['tx'], padding=(sc(12), sc(5)),
+                    bordercolor=t['ln'], focuscolor=t['pn'])
+        s.map('TButton', background=[('active', t['ln'])], foreground=[('active', t['tx'])])
+        s.configure('Accent.TButton', background=t['ac'], foreground=t['at'], font=('Segoe UI', 10, 'bold'))
+        s.map('Accent.TButton', background=[('active', t['ac'])], foreground=[('active', t['at'])])
+        s.configure('Key.TButton', padding=(sc(2), sc(6)), font=('Segoe UI', 9))
+        for w in ('TCheckbutton', 'TRadiobutton'):
+            s.configure(w, background=t['bg'], foreground=t['tx'], indicatorcolor=t['pn'])
+            s.map(w, background=[('active', t['bg'])], indicatorcolor=[('selected', t['ac'])])
+        s.configure('TCombobox', fieldbackground=t['pn'], background=t['ln'], foreground=t['tx'],
+                    arrowcolor=t['tx'], bordercolor=t['ln'], lightcolor=t['pn'], darkcolor=t['pn'], padding=sc(4))
+        s.map('TCombobox', fieldbackground=[('readonly', t['pn'])], foreground=[('readonly', t['tx'])],
+              selectbackground=[('readonly', t['pn'])], selectforeground=[('readonly', t['tx'])],
+              background=[('active', t['ln'])])
+        s.configure('TSpinbox', fieldbackground=t['pn'], foreground=t['tx'], background=t['ln'], arrowcolor=t['tx'],
+                    bordercolor=t['ln'], lightcolor=t['pn'], darkcolor=t['pn'])
+        s.configure('TEntry', fieldbackground=t['pn'], foreground=t['tx'], bordercolor=t['ln'],
+                    lightcolor=t['pn'], darkcolor=t['pn'])
+        s.configure('Horizontal.TScale', background=t['ac'], troughcolor=t['ln'], bordercolor=t['ln'],
+                    lightcolor=t['ac'], darkcolor=t['ac'], sliderlength=sc(24), sliderthickness=sc(18))
+        s.configure('Vertical.TScrollbar', background=t['ln'], troughcolor=t['pn'], bordercolor=t['pn'],
+                    arrowcolor=t['tx'], lightcolor=t['ln'], darkcolor=t['ln'])
+        s.configure('Treeview', background=t['pn'], fieldbackground=t['pn'], foreground=t['tx'], rowheight=sc(28),
+                    bordercolor=t['ln'])
         s.map('Treeview', background=[('selected', t['ac'])], foreground=[('selected', t['at'])])
-        s.configure('Treeview.Heading', background=t['ln'], foreground=t['tx'])
+        s.configure('Treeview.Heading', background=t['ln'], foreground=t['tx'], font=('Segoe UI', 10, 'bold'),
+                    relief='flat')
         self.option_add('*TCombobox*Listbox.background', t['pn'])
         self.option_add('*TCombobox*Listbox.foreground', t['tx'])
+        self.option_add('*TCombobox*Listbox.selectBackground', t['ac'])
+        self.option_add('*TCombobox*Listbox.selectForeground', t['at'])
         for c in self.canv:
             try:
-                if isinstance(c, Pic):
-                    continue
-                c.configure(bg=t['pn'])
+                c.configure(bg=t['pn'], highlightbackground=t['ln'], highlightthickness=1)
                 if isinstance(c, (tk.Text, tk.Listbox)):
-                    c.configure(fg=t['tx'], highlightbackground=t['ln'])
-                else:
-                    c.configure(highlightbackground=t['ln'])
+                    c.configure(fg=t['tx'], selectbackground=t['ac'], selectforeground=t['at'])
             except tk.TclError:
                 pass
+        sig = (t['pn'], t['ac'])
+        if sig != self._tsig:
+            self._tsig = sig
+            for p in list(self.pics):
+                try:
+                    p.gl.clear()
+                    if p.kind:
+                        p.load(p.kind, True)
+                except tk.TclError:
+                    self.pics.remove(p)
 
     # ---- main loop
     def tick(self):
@@ -845,6 +1222,8 @@ class App(tk.Tk):
             else:
                 c['pic'].update_state(set(), (0, 0, 0, 0), col)
         p0 = next((q for q in pads if q['slot'] == 0), None)
+        if self.rec is not None and p0:
+            self.rec.append((time.time(), set(p0['pressed'])))
         look = self.slot(0).get('look') or (p0['kind'] if p0 else 'series')
         self.ppic.load(look)
         lb = self.prof['lb']
@@ -873,7 +1252,7 @@ class App(tk.Tk):
         th = self.theme()
         cv.delete('all')
         cv.configure(bg=th['pn'])
-        w, h = 360, 110
+        w, h = int(cv['width']), int(cv['height'])
         cv.create_rectangle(0, 0, c['dz'] / 100.0 * w, h, fill=th['ln'], outline='')
         pts = []
         for x in range(0, w + 1, 4):
