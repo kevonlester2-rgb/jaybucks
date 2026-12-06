@@ -699,6 +699,8 @@ class Engine(threading.Thread):
         self.vfail = {}
         self.suppress = 0.0
         self.rt = None
+        self.vinfo = {'ok': None, 'error': ''}
+        self.sdl_ok, self._seen = False, set()
         self.rawmap = {}          # {controller name: {target: {'b': index} or {'h': [hat, x, y]}}}
         self.learn = None         # target name while 'learn a button' is waiting
         self.learned = None       # (controller name, target, spec) once a press was seen
@@ -750,12 +752,13 @@ class Engine(threading.Thread):
         self.log('Controller connected: %s (%s)' % (pad.name, pad.kind))
 
     def _events(self):
-        pg, S = _sdl['pg'], _sdl['c']
-        for ev in pg.event.get():
-            if ev.type == _sdl['ev_gc']:
-                self._add(ev.device_index, True)
-            elif ev.type == _sdl['ev_joy'] and not S.is_controller(ev.device_index):
-                self._add(ev.device_index, False)
+        if self.sdl_ok:
+            pg, S = _sdl['pg'], _sdl['c']
+            for ev in pg.event.get():
+                if ev.type == _sdl['ev_gc']:
+                    self._add(ev.device_index, True)
+                elif ev.type == _sdl['ev_joy'] and not S.is_controller(ev.device_index):
+                    self._add(ev.device_index, False)
         for p in list(self.pads):
             if not p.attached():
                 self.pads.remove(p)
@@ -763,6 +766,46 @@ class Engine(threading.Thread):
                     winput.release(k)
                 p.close()
                 self.log('Controller removed: %s' % p.name)
+
+    def selftest(self):
+        """Make a throwaway virtual Xbox 360 pad, push buttons / a stick / a trigger into it and read them
+        back through Windows XInput - exactly what a game does. Proves the driver + virtual pad work."""
+        res = {'driver': False, 'seen': False, 'works': False, 'error': '', 'index': None}
+        if not (self.use_xi or XI.load()):
+            res['error'] = 'XInput is not available on this system'
+            return res
+        try:
+            self.suppress = time.time() + 6.0
+            self.xi_before = {p.xi for p in self.pads if isinstance(p, XPad)}
+            vp = VPad('x360')
+        except Exception as ex:
+            res['error'] = repr(ex)
+            return res
+        res['driver'] = True
+        try:
+            idx = None
+            try:
+                idx = vp.pad.get_index()
+                self.xi_ignore.add(idx)
+            except Exception:
+                pass
+            test = {'A': 1.0, 'RT': 1.0}
+            t0 = time.time()
+            while time.time() - t0 < 3.0:
+                vp.send(test, 1.0, 0.0, 0.0, 0.0)
+                cand = [idx] if idx is not None else [i for i in range(4) if i not in self.xi_before]
+                for i in cand:
+                    st = XI.read(i)
+                    if st is not None:
+                        res['seen'], res['index'] = True, i
+                        self.xi_ignore.add(i)
+                        if (st[0] & 0x1000) and st[2] > 200 and st[3] > 30000:
+                            res['works'] = True
+                            return res
+                time.sleep(0.05)
+            return res
+        finally:
+            vp.close()
 
     def _scan_xinput(self):
         known = {p.xi for p in self.pads if isinstance(p, XPad)}
@@ -824,25 +867,48 @@ class Engine(threading.Thread):
                 except Exception:
                     pass
                 self.vpads[slot] = vp
+                self.vinfo = {'ok': True, 'error': ''}
                 self.log('Virtual %s controller started for slot %d.' % ('DualShock 4' if want == 'ds4' else 'Xbox 360', slot + 1))
             except Exception as e:
                 self.vfail[slot] = time.time() + 5
+                self.vinfo = {'ok': False, 'error': repr(e)}
                 self.log('Could not start the virtual controller: %r - is the driver installed? Settings tab > Install controller driver' % e)
         return vp
 
     # -- main loop
+    def _guard(self, fn, *a):
+        """Run a step; one broken step must never stop the whole engine."""
+        try:
+            return fn(*a)
+        except Exception as ex:
+            key = '%s:%r' % (getattr(fn, '__name__', 'step'), ex)
+            if key not in self._seen:
+                self._seen.add(key)
+                self.log('Problem in %s: %r' % (getattr(fn, '__name__', 'step'), ex))
+
     def run(self):
         try:
-            _setup_sdl(self.hidapi_xbox)
-            try:                               # pads that were already plugged in before we started
-                pg, S = _sdl['pg'], _sdl['c']
-                for i in range(pg.joystick.get_count()):
-                    self._add(i, bool(S.is_controller(i)))
-            except Exception as e:
-                self.log('Startup scan: %r' % e)
+            try:
+                _setup_sdl(self.hidapi_xbox)
+                self.sdl_ok = True
+            except Exception:
+                self.log('SDL could not start, so PlayStation / Switch / other pads are unavailable. '
+                         'Xbox-style pads still work through Windows XInput.\n' + traceback.format_exc())
+                if not self.use_xi:
+                    self.use_xi = XI.load()
+            if self.sdl_ok:
+                try:                           # pads that were already plugged in before we started
+                    pg, S = _sdl['pg'], _sdl['c']
+                    for i in range(pg.joystick.get_count()):
+                        self._add(i, bool(S.is_controller(i)))
+                except Exception as e:
+                    self.log('Startup scan: %r' % e)
             if sys.platform == 'win32':
-                import ctypes
-                ctypes.windll.winmm.timeBeginPeriod(1)
+                try:
+                    import ctypes
+                    ctypes.windll.winmm.timeBeginPeriod(1)
+                except Exception:
+                    pass
             self._loop()
         except Exception:
             self.snap = {'pads': [], 'hz': 0, 'error': traceback.format_exc()}
@@ -854,14 +920,14 @@ class Engine(threading.Thread):
         hz_now = 0
         while self.alive:
             now = time.perf_counter()
-            self._events()
+            self._guard(self._events)
             if self.use_xi:
                 if time.time() >= self.xi_next:
                     self.xi_next = time.time() + 1.0
-                    self._scan_xinput()
+                    self._guard(self._scan_xinput)
                 for p in self.pads:
                     if isinstance(p, XPad):
-                        p.poll()
+                        self._guard(p.poll)
             snaps = []
             for slot, pad in enumerate(self.pads[:4]):
                 try:
@@ -912,7 +978,7 @@ class Engine(threading.Thread):
             n += 1
             if now - t0 >= 1.0:
                 hz_now, n, t0 = n / (now - t0), 0, now
-            self.snap = {'pads': snaps, 'hz': hz_now, 'error': ''}
+            self.snap = {'pads': snaps, 'hz': hz_now, 'error': '', 'sdl': self.sdl_ok, 'xi': self.use_xi}
             period = 1.0 / max(30, self.hz)
             nxt += period
             d = nxt - time.perf_counter()
