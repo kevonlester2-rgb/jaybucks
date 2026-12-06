@@ -1205,7 +1205,7 @@ class App(tk.Tk):
             it.append(('bad', 'No controller detected. Plug it in, press any button, wait 3 seconds, then check again.'))
         for p in pads:
             r = p['raw']
-            it.append(('ok', 'Controller %d: %s  (reading via %s)' % (p['slot'] + 1, p['name'], p.get('src', 'SDL'))))
+            it.append(('ok', 'Controller %d: %s  -  %s  (reading via %s)' % (p['slot'] + 1, p['name'], p.get('conn', 'connected'), p.get('src', 'SDL'))))
             it.append(('info', 'Right now: LS %+.2f %+.2f   RS %+.2f %+.2f   LT %.2f   RT %.2f   buttons: %s' % (
                 r[0], r[1], r[2], r[3], r[4], r[5], ', '.join(sorted(p['pressed'])) or 'none')))
             it.append(('info', 'Move both sticks and pull both triggers, then press Check again: these numbers must change. '
@@ -1725,8 +1725,8 @@ class App(tk.Tk):
                 if r[5] > .1:
                     pr.add('RT')
                 c['pic'].update_state(pr, r[:4], col)
-                c['live'].configure(text='Output to games: %s   Reading via: %s\nLS %+.2f %+.2f   RS %+.2f %+.2f   LT %.2f   RT %.2f' % (
-                    'ON' if p['out'] else 'off', p.get('src', 'SDL'), r[0], r[1], r[2], r[3], r[4], r[5]))
+                c['live'].configure(text='Connection: %s   Output to games: %s   Reading via: %s\nLS %+.2f %+.2f   RS %+.2f %+.2f   LT %.2f   RT %.2f' % (
+                    p.get('conn', '?'), 'ON' if p['out'] else 'off', p.get('src', 'SDL'), r[0], r[1], r[2], r[3], r[4], r[5]))
             else:
                 c['pic'].update_state(set(), (0, 0, 0, 0), col)
         p0 = next((q for q in pads if q['slot'] == 0), None)
