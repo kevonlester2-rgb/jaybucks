@@ -215,6 +215,7 @@ def macro_out(a, st, pressed, now, min_hold=5):
         active = st.get('on', False)
         if active and now - st['t0'] >= total:
             st['on'] = active = False
+    st['active'] = bool(active and 't0' in st)
     if not active or 't0' not in st:
         return {}
     pos = (now - st['t0']) % total
@@ -301,6 +302,7 @@ def route(pressed, lt, rt, prof, now, mstate=None):
     mstate = {} if mstate is None else mstate
     shift = any(cmap.get(s) == 'Shift' and s in pressed for s in SRC)
     quiet = set()                      # trigger buttons used by turbo / macros do not pass through
+    names = []                         # macros that are running right now (for the overlay)
     for idx, a in enumerate(prof.get('actions', [])):
         if a.get('type') == 'Turbo' and a.get('src') in pressed:
             on = int(now * max(1.0, a.get('hz', 10)) * 2) % 2 == 0
@@ -308,8 +310,11 @@ def route(pressed, lt, rt, prof, now, mstate=None):
             out[t] = max(out.get(t, 0.0), 1.0 if on else 0.0)
             quiet.add(a['src'])
         elif a.get('type') == 'Macro':
-            for t, v in macro_out(a, mstate.setdefault(idx, {}), pressed, now, prof['ot'].get('min_hold', 20.0)).items():
+            ms_ = mstate.setdefault(idx, {})
+            for t, v in macro_out(a, ms_, pressed, now, prof['ot'].get('min_hold', 20.0)).items():
                 out[t] = max(out.get(t, 0.0), v)
+            if ms_.get('active'):
+                names.append(a.get('name', 'macro'))
             quiet.add(a['src'])
     for s in SRC:
         if s == 'LT':
@@ -337,6 +342,7 @@ def route(pressed, lt, rt, prof, now, mstate=None):
             t = s if s in OUT_NAMES else None
         if t:
             out[t] = max(out.get(t, 0.0), v)
+    mstate['_names'] = names
     return out
 
 
@@ -1023,8 +1029,12 @@ class Engine(threading.Thread):
                                 ox, oy = (sd[1] or ox), (sd[2] or oy)
                             else:
                                 px, py = (sd[1] or px), (sd[2] or py)
-                    self._deliver(pad, {k for k, v in out.items() if ':' in k and v >= .5}, speed, dt, bool(want))
+                    kb = {k for k, v in out.items() if ':' in k and v >= .5}
+                    self._deliver(pad, kb, speed, dt, bool(want))
                     out = {k: v for k, v in out.items() if ':' not in k}
+                    sent = {'btn': sorted(k for k, v in out.items() if v >= .5 and k in OUT_NAMES and k not in ('LT', 'RT')),
+                            'lt': out.get('LT', 0.0), 'rt': out.get('RT', 0.0), 'sticks': (ox, oy, px, py),
+                            'keys': sorted(kb), 'macros': list(pad.mstate.get('_names', []))}
                     if self.rt and self.rt[0] == slot:
                         pad.rumble(self.rt[1], self.rt[2], 600)
                         self.rt = None
@@ -1041,7 +1051,7 @@ class Engine(threading.Thread):
                     diag = {'guid': pad.guid, 'vid': pad.vid, 'pid': pad.pid, 'mapped': bool(pad.c) or pad.src == 'XInput', 'raw': raw}
                     snaps.append({'slot': slot, 'name': pad.name, 'kind': pad.kind, 'src': pad.src, 'conn': pad.conn_text(), 'pressed': pressed, 'diag': diag,
                                   'raw': (lx, ly, rx, ry, lt, rt), 'proc': (ox, oy, px, py, plt, prt),
-                                  'out': bool(vp)})
+                                  'out': bool(vp), 'sent': sent})
                 except Exception as e:
                     self.log('Error reading %s: %r' % (pad.name, e))
             for slot in range(4):                  # real pad missing (e.g. Bluetooth -> cable swap): keep the virtual
