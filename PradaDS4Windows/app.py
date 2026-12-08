@@ -5,6 +5,7 @@ import math
 import os
 import queue
 import subprocess
+import threading
 import sys
 import time
 import ctypes
@@ -780,6 +781,84 @@ class MacroEditor(tk.Toplevel):
             pass
 
 
+class Overlay(tk.Toplevel):
+    """Always-on-top input display: what YOU press (white ring) vs what Prada SENDS to the game (filled)."""
+    ROWS = [['A', 'B', 'X', 'Y'], ['LB', 'RB', 'LS click', 'RS click'], ['View', 'Menu', 'Guide', 'D-pad Up'],
+            ['D-pad Left', 'D-pad Down', 'D-pad Right']]
+    SHORT = {'LS click': 'L3', 'RS click': 'R3', 'D-pad Up': 'Up', 'D-pad Down': 'Dn', 'D-pad Left': 'Lt',
+             'D-pad Right': 'Rt', 'Guide': 'Xbox'}
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.app, self.sc = app, app.sc
+        sc = self.sc
+        self.overrideredirect(True)
+        self.attributes('-topmost', True)
+        try:
+            self.attributes('-alpha', 0.92)
+        except tk.TclError:
+            pass
+        self.W, self.H = sc(480), sc(290)
+        self.geometry('%dx%d+%d+%d' % (self.W, self.H, sc(30), sc(30)))
+        self.cv = tk.Canvas(self, width=self.W, height=self.H, highlightthickness=1, bg='#14171c',
+                            highlightbackground='#555555')
+        self.cv.pack()
+        self.dx = self.dy = 0
+        self.cv.bind('<ButtonPress-1>', self._down)
+        self.cv.bind('<B1-Motion>', self._move)
+        self.cv.bind('<Button-3>', lambda e: app.toggle_overlay())
+
+    def _down(self, e):
+        self.dx, self.dy = e.x, e.y
+
+    def _move(self, e):
+        self.geometry('+%d+%d' % (self.winfo_x() + e.x - self.dx, self.winfo_y() + e.y - self.dy))
+
+    def refresh(self, snap, warn):
+        cv, sc = self.cv, self.sc
+        acc = self.app.theme()['ac']
+        cv.delete('all')
+        f = ('Segoe UI', 8)
+        cv.create_text(sc(8), sc(10), anchor='w', text='Prada overlay  -  drag to move, right-click to close', fill='#8a8f98', font=f)
+        p = next((q for q in snap['pads'] if q['slot'] == 0), None)
+        if not p or 'sent' not in p:
+            cv.create_text(self.W // 2, self.H // 2, text='No controller detected', fill='#ff5a5a', font=('Segoe UI', 12, 'bold'))
+            return
+        real, sent, r = set(p['pressed']), p['sent'], p['raw']
+        st = sent['sticks']
+        for cx, rx, ry, sx, sy, nm in ((sc(70), r[0], r[1], st[0], st[1], 'Left stick'), (sc(185), r[2], r[3], st[2], st[3], 'Right stick')):
+            cy, R = sc(105), sc(36)
+            cv.create_oval(cx - R, cy - R, cx + R, cy + R, outline='#666666', width=2)
+            cv.create_oval(cx + rx * R - sc(6), cy + ry * R - sc(6), cx + rx * R + sc(6), cy + ry * R + sc(6), outline='#ffffff', width=2)
+            cv.create_oval(cx + sx * R - sc(4), cy + sy * R - sc(4), cx + sx * R + sc(4), cy + sy * R + sc(4), fill=acc, outline='')
+            cv.create_text(cx, cy + R + sc(12), text=nm, fill='#aaaaaa', font=f)
+        for x, nm, rv, sv in ((sc(255), 'LT', r[4], sent['lt']), (sc(292), 'RT', r[5], sent['rt'])):
+            top, bot = sc(70), sc(140)
+            cv.create_rectangle(x, top, x + sc(26), bot, outline='#666666')
+            cv.create_rectangle(x, bot - (bot - top) * sv, x + sc(26), bot, fill=acc, outline='')
+            cv.create_rectangle(x, bot - (bot - top) * rv, x + sc(26), bot, outline='#ffffff', width=2)
+            cv.create_text(x + sc(13), bot + sc(11), text=nm, fill='#aaaaaa', font=f)
+        for ri, row in enumerate(self.ROWS):
+            for ci, nm in enumerate(row):
+                x0, y0 = sc(340) + ci * sc(34), sc(36) + ri * sc(30)
+                on = nm in sent['btn']
+                cv.create_rectangle(x0, y0, x0 + sc(31), y0 + sc(26), fill=acc if on else '#1d2025',
+                                    outline='#ffffff' if nm in real else '#555555', width=2 if nm in real else 1)
+                cv.create_text(x0 + sc(15), y0 + sc(13), text=self.SHORT.get(nm, nm), fill='#000000' if on else '#cccccc', font=f)
+        y = sc(178)
+        mac = sent['macros']
+        cv.create_text(sc(8), y, anchor='w', text='Macro running: ' + (', '.join(mac) if mac else '-'),
+                       fill=acc if mac else '#8a8f98', font=('Segoe UI', 10, 'bold'))
+        cv.create_text(sc(8), y + sc(20), anchor='w', fill='#cccccc', font=f,
+                       text='Keys / mouse sent: ' + (', '.join(k.split(':', 1)[1] for k in sent['keys']) or '-'))
+        cv.create_text(sc(8), y + sc(36), anchor='w', fill='#cccccc', font=f,
+                       text='Connection: %s    Output to games: %s' % (p.get('conn', '?'), 'ON' if p['out'] else 'OFF'))
+        cv.create_text(sc(8), y + sc(52), anchor='w', fill='#8a8f98', font=f,
+                       text='White ring = you pressed it.  Filled = Prada sent it to the game.')
+        if warn:
+            cv.create_text(sc(8), self.H - sc(30), anchor='w', fill='#ff5a5a', font=('Segoe UI', 9, 'bold'), width=self.W - sc(16), text=warn)
+
+
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
@@ -797,6 +876,7 @@ class App(tk.Tk):
                                  min(self.sc(880), self.winfo_screenheight() - 90)))
         self.pics, self.dlg, self._tsig, self.macroed = [], None, None, None
         self.nopad_since, self.hh_fix, self.banner_on = None, 0.0, False
+        self.overlay, self.hh_state, self.hh_poll = None, None, 0.0
         self.mlist = None
         self.canv, self.graphs, self.cards, self.sig, self.note, self.rec = [], [], [], None, None, None
         self.logq = queue.Queue()
@@ -895,6 +975,7 @@ class App(tk.Tk):
         top = ttk.Frame(t)
         top.pack(fill='x', padx=8, pady=6)
         ttk.Button(top, text='Check my setup', style='Accent.TButton', command=self.health).pack(side='right')
+        ttk.Button(top, text='Overlay (show / hide)', command=self.toggle_overlay).pack(side='right', padx=6)
         ttk.Label(top, text='Plug in a controller or press any button. Click "Start output" so games see your '
                             'changed controller.', wraplength=self.sc(1000)).pack(side='left')
         self.banner = tk.Label(t, text='', fg='#ff5a5a', bg=self.theme()['bg'], anchor='w', justify='left',
@@ -1205,6 +1286,19 @@ class App(tk.Tk):
             self.prof['actions'].pop(self.midx[sel[0]])
             self.build_profile_panels()
 
+    def toggle_overlay(self):
+        if self.overlay is not None:
+            try:
+                self.overlay.destroy()
+            except tk.TclError:
+                pass
+            self.overlay = None
+            return
+        self.overlay = Overlay(self)
+
+    def _poll_hh(self):
+        self.hh_state = hidhide.cloak_on() if hidhide.installed() else None
+
     def apply_cloak(self):
         """Hide the real controller from games only while Prada is feeding them the virtual one."""
         if not self.cfg.get('auto_cloak') or not hidhide.installed():
@@ -1276,6 +1370,13 @@ class App(tk.Tk):
             it.append(('info', 'Prada is not running as administrator. Games that run as administrator ignore keyboard / mouse actions and '
                                'macros sent by a normal program (controller output is not affected). Settings > Restart Prada as administrator.'))
         sc0 = self.slot(0)
+        if sc0['active'] and pads:
+            cl2 = hidhide.cloak_on() if hidhide.installed() else None
+            if not hidhide.installed() or cl2 is False:
+                it.append(('bad', 'The game can probably see TWO controllers: your real one AND Prada\'s virtual one. That causes doubled or '
+                                  'jerky camera movement and inputs that seem to cut out when you press other buttons. Fix: install HidHide, '
+                                  'hide your real controller (Devices tab), allow Prada, then click Start output. The Overlay button shows '
+                                  'what you press versus what Prada sends.'))
         it.append(('ok' if sc0['active'] else 'warn',
                    'Start output is ON for controller 1.' if sc0['active'] else
                    'Start output is OFF. Games only see the changed controller after you click "Start output".'))
@@ -1890,6 +1991,18 @@ class App(tk.Tk):
         if self.macroed is not None and p0:
             self.macroed.feed(set(p0['pressed']))
         self.update_test()
+        if any(self.slot(i)['active'] for i in range(4)) and time.time() - self.hh_poll > 5:
+            self.hh_poll = time.time()
+            threading.Thread(target=self._poll_hh, daemon=True).start()
+        if self.overlay is not None:
+            p_ = next((q for q in pads if q['slot'] == 0), None)
+            warn = ''
+            if p_ and p_.get('out') and (not hidhide.installed() or self.hh_state is False):
+                warn = 'The game may see TWO controllers (your real one + Prada). That doubles / jerks movement. Hide the real one with HidHide.'
+            try:
+                self.overlay.refresh(snap, warn)
+            except tk.TclError:
+                self.overlay = None
         look = self.slot(0).get('look') or (p0['kind'] if p0 else 'series')
         self.ppic.load(look)
         lb = self.prof['lb']
