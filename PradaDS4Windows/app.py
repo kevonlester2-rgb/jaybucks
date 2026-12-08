@@ -73,6 +73,7 @@ class hidhide:
     def register_app(path):
         return hidhide.run('--app-reg', path)
 
+VERSION = '1.0.0'
 DATA = os.path.join(os.environ.get('APPDATA') or os.path.expanduser('~'), 'PradaDS4Windows')
 os.makedirs(DATA, exist_ok=True)
 CFG_FILE = os.path.join(DATA, 'config.json')
@@ -576,6 +577,7 @@ class MacroEditor(tk.Toplevel):
         r.pack(fill='x', pady=sc(8))
         ttk.Button(r, text='Load Preset', command=self.load_preset).pack(side='left', expand=True, fill='x', padx=(0, 3))
         ttk.Button(r, text='Save Preset', command=self.save_preset).pack(side='left', expand=True, fill='x')
+        ttk.Button(side, text='Insert Press...', command=self.insert_press).pack(fill='x', pady=2)
         ttk.Button(side, text='Insert Wait', command=self.insert_wait).pack(fill='x', pady=2)
         ttk.Checkbutton(side, text='Record Delays', variable=self.delays).pack(pady=sc(8))
         ttk.Label(side, text='Double click on a wait to edit the time', wraplength=sc(250)).pack(anchor='w', pady=(0, sc(6)))
@@ -674,6 +676,25 @@ class MacroEditor(tk.Toplevel):
         self.events.insert(at, ['wait', 100])
         self.refresh(at)
 
+    def insert_press(self):
+        s = simpledialog.askstring('Insert Press', 'What to press (join several with +). Examples:\n'
+                                   'A   RT   D-pad Up   LS Up   RS Right   Key:Space   Scan:W   Mouse Left', parent=self)
+        if not s:
+            return
+        names = [E.parse_macro_name(x) for x in s.split('+')]
+        if None in names:
+            self.app.say('Unknown name in "%s". Examples: A, RT, LS Up, Key:Space, Scan:W, Mouse Left' % s)
+            return
+        ms = simpledialog.askinteger('Insert Press', 'How long to hold it (milliseconds):', initialvalue=50,
+                                     minvalue=5, maxvalue=600000, parent=self)
+        if not ms:
+            return
+        sel = self.lb.curselection()
+        at = sel[0] + 1 if sel else len(self.events)
+        new = [['down', n] for n in names] + [['wait', ms]] + [['up', n] for n in names]
+        self.events[at:at] = new
+        self.refresh(at + len(new) - 1)
+
     def edit_wait(self, e=None):
         sel = self.lb.curselection()
         if not sel or self.events[sel[0]][0] != 'wait':
@@ -762,7 +783,7 @@ class MacroEditor(tk.Toplevel):
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title('Prada DS4Windows')
+        self.title('Prada DS4Windows %s' % VERSION)
         try:
             self.ui = max(1.0, self.winfo_fpixels('1i') / 96.0)
         except Exception:
@@ -775,6 +796,7 @@ class App(tk.Tk):
         self.geometry('%dx%d' % (min(self.sc(1400), self.winfo_screenwidth() - 60),
                                  min(self.sc(880), self.winfo_screenheight() - 90)))
         self.pics, self.dlg, self._tsig, self.macroed = [], None, None, None
+        self.nopad_since, self.hh_fix, self.banner_on = None, 0.0, False
         self.mlist = None
         self.canv, self.graphs, self.cards, self.sig, self.note, self.rec = [], [], [], None, None, None
         self.logq = queue.Queue()
@@ -796,6 +818,7 @@ class App(tk.Tk):
         self.apply_theme()
         self.protocol('WM_DELETE_WINDOW', self.close)
         self.after(50, self.tick)
+        self.after(900, self.welcome)
         self.after(3000, self.auto_check)
 
     # ---- persistence
@@ -874,6 +897,8 @@ class App(tk.Tk):
         ttk.Button(top, text='Check my setup', style='Accent.TButton', command=self.health).pack(side='right')
         ttk.Label(top, text='Plug in a controller or press any button. Click "Start output" so games see your '
                             'changed controller.', wraplength=self.sc(1000)).pack(side='left')
+        self.banner = tk.Label(t, text='', fg='#ff5a5a', bg=self.theme()['bg'], anchor='w', justify='left',
+                               font=('Segoe UI', 10, 'bold'), wraplength=self.sc(1100))
         self.cardhost = ttk.Frame(t)
         self.cardhost.pack(fill='both', expand=True, padx=8)
 
@@ -941,6 +966,8 @@ class App(tk.Tk):
         ttk.Button(top, text='Save', style='Accent.TButton', command=self.save_profile).pack(side='left', padx=2)
         ttk.Button(top, text='New', command=self.new_profile).pack(side='left', padx=2)
         ttk.Button(top, text='Delete', command=self.del_profile).pack(side='left', padx=2)
+        ttk.Button(top, text='Export...', command=self.export_profile).pack(side='left', padx=2)
+        ttk.Button(top, text='Import...', command=self.import_profile).pack(side='left', padx=2)
         self.presetv = tk.StringVar(value='Select Preset')
         pc = ttk.Combobox(top, textvariable=self.presetv, values=list(PRESETS), state='readonly', width=24)
         pc.pack(side='left', padx=8)
@@ -1007,6 +1034,9 @@ class App(tk.Tk):
         ttk.Label(f, text='Rumble from games is passed to your real controller.').pack(anchor='w', padx=8, pady=6)
         Slider(f, 'Rumble Strength', self.prof['ot'], 'rumble', 0, 100, .1).pack(fill='x', padx=8, pady=4)
         Slider(f, 'Mouse Speed (px/sec)', self.prof['ot'], 'mouse', 100, 6000, 10).pack(fill='x', padx=8, pady=4)
+        Slider(f, 'Min macro press (ms)', self.prof['ot'], 'min_hold', 5, 200, 1).pack(fill='x', padx=8, pady=4)
+        ttk.Label(f, wraplength=self.sc(520), text='Every macro press lasts at least this long so games running at low FPS still see it. '
+                  'Lower it only if a macro needs very quick taps.').pack(anchor='w', padx=8)
         ttk.Label(f, text='Gyro, touchpad and real lightbar LEDs are not in this version.').pack(anchor='w', padx=8, pady=6)
         self.fill_tree()
         if self.mlist is not None:
@@ -1242,6 +1272,9 @@ class App(tk.Tk):
             else:
                 it.append(('bad', 'VIRTUAL CONTROLLER TEST FAILED: Windows sees the virtual controller (slot %s) but its inputs '
                                   'did not register. Send me this report.' % (test['index'] + 1)))
+        if self.is_admin() is False:
+            it.append(('info', 'Prada is not running as administrator. Games that run as administrator ignore keyboard / mouse actions and '
+                               'macros sent by a normal program (controller output is not affected). Settings > Restart Prada as administrator.'))
         sc0 = self.slot(0)
         it.append(('ok' if sc0['active'] else 'warn',
                    'Start output is ON for controller 1.' if sc0['active'] else
@@ -1269,6 +1302,11 @@ class App(tk.Tk):
                 it.append(('ok', 'HidHide is hiding the real controller; games should see only the Prada virtual controller.'))
             else:
                 it.append(('info', 'HidHide is installed but not hiding anything right now (games can see your real controller).'))
+            if cl:
+                it.append(('info', 'HidHide hides each connection SEPARATELY: your controller over Bluetooth and over the USB cable are '
+                                   'two different devices. After you plug in the cable, open HidHide Configuration Client > Devices and '
+                                   'tick the controller entries that appear for the cable too. Plug the cable in BEFORE you click Start '
+                                   'output and launch the game, and do not switch cable/Bluetooth during a match.'))
             if cl and not reg:
                 it.append(('bad', 'Prada is not on the HidHide allow list, so Prada cannot see the controller either. '
                                   'Click "Allow Prada in HidHide".'))
@@ -1520,6 +1558,10 @@ class App(tk.Tk):
         ttk.Checkbutton(f, text='Advanced: read Xbox pads through SDL instead of Windows XInput (restart the app; only '
                                 'for Elite paddles / Xbox button - can break third-party pads)', variable=v,
                         command=lambda: (self.cfg.__setitem__('sdl_xbox', bool(v.get())), self.save())).pack(anchor='w', pady=2)
+        ttk.Label(f, wraplength=self.sc(760), text='Prada DS4Windows %s. Not made by or connected to Microsoft, Sony, Valve or '
+                  'Activision. Using turbo or macros in online games can get you banned.' % VERSION).pack(anchor='w', pady=6)
+        ttk.Button(f, text='Restart Prada as administrator (needed when a game runs as admin and ignores keys / mouse)',
+                   command=self.restart_admin).pack(anchor='w', pady=4)
         ttk.Button(f, text='Install controller driver (ViGEmBus)', command=self.install_driver).pack(anchor='w', pady=8)
         ttk.Label(f, wraplength=760, text='\nIMPORTANT: so games do not see your real controller AND the virtual one, hide '
                   'the real one with HidHide (see README.txt). Settings live here: %s' % DATA).pack(anchor='w')
@@ -1562,6 +1604,81 @@ class App(tk.Tk):
         self.refresh_profile_lists()
         self.save()
         self.say('Saved profile "%s"' % self.cur)
+
+    def export_profile(self):
+        from tkinter import filedialog
+        f = filedialog.asksaveasfilename(defaultextension='.json', initialfile=self.cur + '.prada.json',
+                                         filetypes=[('Prada profile', '*.json')])
+        if f:
+            json.dump({'app': 'PradaDS4Windows', 'version': VERSION, 'name': self.cur, 'profile': self.prof},
+                      open(f, 'w'), indent=1)
+            self.say('Profile "%s" exported. Send that file to a friend.' % self.cur)
+
+    def import_profile(self):
+        from tkinter import filedialog
+        f = filedialog.askopenfilename(filetypes=[('Prada profile', '*.json')])
+        if not f:
+            return
+        try:
+            d = json.load(open(f))
+            p = d['profile']
+            assert isinstance(p, dict) and 'ls' in p
+        except Exception:
+            self.say('That file is not a Prada profile.')
+            return
+        base = name = str(d.get('name', 'imported'))
+        n = 2
+        while name in self.profiles:
+            name = '%s (%d)' % (base, n)
+            n += 1
+        self.profiles[name] = E.fix_profile(p)
+        self.cur = name
+        self.refresh_profile_lists()
+        self.build_profile_panels()
+        self.save()
+        self.say('Imported profile "%s".' % name)
+
+    def is_admin(self):
+        try:
+            return bool(ctypes.windll.shell32.IsUserAnAdmin())
+        except Exception:
+            return None
+
+    def restart_admin(self):
+        try:
+            params = '' if getattr(sys, 'frozen', False) else '"%s"' % os.path.abspath(sys.argv[0])
+            if ctypes.windll.shell32.ShellExecuteW(None, 'runas', sys.executable, params, None, 1) > 32:
+                self.close()
+        except Exception as ex:
+            self.say('Could not restart as administrator: %r' % ex)
+
+    def welcome(self):
+        if self.cfg.get('welcomed'):
+            return
+        self.cfg['welcomed'] = True
+        self.save()
+        w = tk.Toplevel(self)
+        w.title('Welcome to Prada DS4Windows')
+        w.configure(bg=self.theme()['bg'])
+        w.transient(self)
+        w.geometry('%dx%d' % (self.sc(760), self.sc(520)))
+        steps = ('1.  Plug in your controller (cable or Bluetooth) and press any button.\n\n'
+                 '2.  Open the Controllers tab. Your controller should appear with its photo.\n\n'
+                 '3.  Click "Check my setup". Fix anything it marks FIX (it explains how).\n\n'
+                 '4.  Click "Start output" so games see your changed controller, then start your game and choose '
+                 'the controller as normal.\n\n'
+                 '5.  Optional: install HidHide to hide your real controller so games do not see two controllers.\n\n'
+                 'Dead zones, curves, remaps, keyboard and mouse actions and macros are in the Profiles and Macros tabs. '
+                 'You can export a profile and send it to a friend.\n\n'
+                 'Note: using turbo or macros in online games can get you banned. Prada DS4Windows is not made by or '
+                 'connected to Microsoft, Sony, Valve or Activision.')
+        tk.Label(w, text=steps, justify='left', anchor='nw', wraplength=self.sc(700), bg=self.theme()['bg'],
+                 fg=self.theme()['tx'], font=('Segoe UI', 11)).pack(fill='both', expand=True, padx=20, pady=16)
+        r = ttk.Frame(w)
+        r.pack(pady=12)
+        ttk.Button(r, text='Check my setup now', style='Accent.TButton',
+                   command=lambda: (w.destroy(), self.health())).pack(side='left', padx=6)
+        ttk.Button(r, text='Close', command=w.destroy).pack(side='left', padx=6)
 
     def new_profile(self):
         n = 'profile %d' % (len(self.profiles) + 1)
@@ -1728,6 +1845,28 @@ class App(tk.Tk):
         if sig != self.sig:
             self.sig = sig
             self.rebuild_cards(pads)
+        act = any(self.slot(i)['active'] for i in range(4))
+        if act and not pads:
+            if self.nopad_since is None:
+                self.nopad_since = time.time()
+            elif time.time() - self.nopad_since > 4:
+                msg = ('Start output is ON but Prada cannot see your real controller, so the game gets nothing. If you use '
+                       'HidHide, Prada must be on its allow list.')
+                if hidhide.installed() and time.time() - self.hh_fix > 30:
+                    self.hh_fix = time.time()
+                    hidhide.register_app(sys.executable)
+                    msg += ' I just added this Prada to the allow list: unplug and replug the controller.'
+                else:
+                    msg += ' Check my setup > "Allow Prada in HidHide" or "Show real controller to games".'
+                self.banner.configure(text=msg, bg=self.theme()['bg'])
+                if not self.banner_on:
+                    self.banner.pack(fill='x', padx=8, pady=4, before=self.cardhost)
+                    self.banner_on = True
+        else:
+            self.nopad_since = None
+            if self.banner_on:
+                self.banner.pack_forget()
+                self.banner_on = False
         t = time.time()
         for c in self.cards:
             p = next((q for q in pads if q['slot'] == c['slot']), None)
