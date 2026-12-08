@@ -29,7 +29,7 @@ TRIG_DEF = dict(dz=0.0, mz=100.0, adz=0.0, mo=100.0, sens=1.0, curve='Linear', e
 def new_profile():
     return {'ls': dict(STICK_DEF), 'rs': dict(STICK_DEF), 'l2': dict(TRIG_DEF), 'r2': dict(TRIG_DEF),
             'lb': {'mode': 'Static color', 'r': 0, 'g': 200, 'b': 60, 'bright': 100.0, 'speed': 50.0},
-            'ot': {'rumble': 100.0, 'mouse': 1500.0}, 'map': {}, 'smap': {}, 'actions': []}
+            'ot': {'rumble': 100.0, 'mouse': 1500.0, 'min_hold': 20.0}, 'map': {}, 'smap': {}, 'actions': []}
 
 
 def fix_profile(p):
@@ -172,10 +172,28 @@ def trigger(v, c):
     return shape(v, c)
 
 
-def macro_out(a, st, pressed, now):
+STICK_NAMES = {'LS Up': ('l', 0, -1), 'LS Down': ('l', 0, 1), 'LS Left': ('l', -1, 0), 'LS Right': ('l', 1, 0),
+               'RS Up': ('r', 0, -1), 'RS Down': ('r', 0, 1), 'RS Left': ('r', -1, 0), 'RS Right': ('r', 1, 0)}
+
+
+def parse_macro_name(text):
+    """What a macro step may press: a controller button, a stick direction, Key:Space, Scan:W, Mouse Left ..."""
+    s = (text or '').strip()
+    if s in OUT_NAMES or s in STICK_NAMES:
+        return s
+    for pre, kp in (('Key:', 'K:'), ('Scan:', 'KS:')):
+        if s.startswith(pre) and s[len(pre):] in winput.KEYS:
+            return kp + s[len(pre):]
+    if s in winput.MOUSE_BTN or s in winput.WHEEL:
+        return 'M:' + s
+    return None
+
+
+def macro_out(a, st, pressed, now, min_hold=5):
     """One macro for one frame. Steps: {'op':'press'|'wait','btns':[..],'ms':n}."""
     steps = a.get('steps', [])
-    total = sum(max(5, s.get('ms', 50)) for s in steps) / 1000.0
+    dur = lambda s: max(min_hold if s.get('op') == 'press' else 5, s.get('ms', 50)) / 1000.0   # presses last long enough for a game to see them
+    total = sum(dur(s) for s in steps)
     if not steps or total <= 0:
         return {}
     down = a['src'] in pressed
@@ -202,7 +220,7 @@ def macro_out(a, st, pressed, now):
     pos = (now - st['t0']) % total
     acc = 0.0
     for s in steps:
-        acc += max(5, s.get('ms', 50)) / 1000.0
+        acc += dur(s)
         if pos < acc:
             return {b: 1.0 for b in s.get('btns', [])} if s.get('op') == 'press' else {}
     return {}
@@ -290,7 +308,7 @@ def route(pressed, lt, rt, prof, now, mstate=None):
             out[t] = max(out.get(t, 0.0), 1.0 if on else 0.0)
             quiet.add(a['src'])
         elif a.get('type') == 'Macro':
-            for t, v in macro_out(a, mstate.setdefault(idx, {}), pressed, now).items():
+            for t, v in macro_out(a, mstate.setdefault(idx, {}), pressed, now, prof['ot'].get('min_hold', 20.0)).items():
                 out[t] = max(out.get(t, 0.0), v)
             quiet.add(a['src'])
     for s in SRC:
@@ -998,6 +1016,13 @@ class Engine(threading.Thread):
                     if prof['rs'].get('om') == 'Mouse':
                         px = py = 0.0
                     out = route(pressed, plt, prt, prof, now, pad.mstate)
+                    for k, v in out.items():                 # macro steps that push a stick in a direction
+                        sd = STICK_NAMES.get(k)
+                        if sd and v >= .5:
+                            if sd[0] == 'l':
+                                ox, oy = (sd[1] or ox), (sd[2] or oy)
+                            else:
+                                px, py = (sd[1] or px), (sd[2] or py)
                     self._deliver(pad, {k for k, v in out.items() if ':' in k and v >= .5}, speed, dt, bool(want))
                     out = {k: v for k, v in out.items() if ':' not in k}
                     if self.rt and self.rt[0] == slot:
@@ -1019,9 +1044,18 @@ class Engine(threading.Thread):
                                   'out': bool(vp)})
                 except Exception as e:
                     self.log('Error reading %s: %r' % (pad.name, e))
-            for slot in list(self.vpads):          # controller unplugged -> drop its virtual pad
-                if slot >= len(self.pads):
-                    self.vpads.pop(slot).close()
+            for slot in range(4):                  # real pad missing (e.g. Bluetooth -> cable swap): keep the virtual
+                if slot >= len(self.pads):         # pad alive and neutral so Steam / the game never see it vanish
+                    try:
+                        prof, want = self.provider(slot)
+                    except Exception:
+                        continue
+                    if want:
+                        vp = self._vpad_for(slot, want)
+                        if vp:
+                            vp.send({}, 0.0, 0.0, 0.0, 0.0)
+                    elif slot in self.vpads:
+                        self.vpads.pop(slot).close()
             n += 1
             if now - t0 >= 1.0:
                 hz_now, n, t0 = n / (now - t0), 0, now
